@@ -1,0 +1,67 @@
+Close, but you don't need to finish the mappings first. The discovery step lists every project and builds a draft owner file for you, so fill in the owners after step 3. Before you leave this machine, the only thing to fill in is the `email` section of `config\report.yaml` (`smtp_host`, `username`, `sender`, `to`, `cc`), using the same values as your existing email service. You can also do that on the office laptop.
+
+Copy the whole `gcp-cost-reporter` folder to the office laptop, but leave out the `.venv` folder. Then run these from inside that folder.
+
+**1. Install (once)**
+
+```powershell
+python -m venv .venv
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e .
+```
+
+```powershell
+gcloud auth application-default login
+```
+
+```powershell
+gcloud auth application-default set-quota-project il-gcp-prj-aiagentspace-ss
+```
+
+**2. Check the install (no GCP access needed)**
+
+```powershell
+.\.venv\Scripts\python.exe -m cost_reporter validate-config
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest
+```
+
+**3. Discovery on October**
+
+```powershell
+.\.venv\Scripts\python.exe -m cost_reporter discover --month 2026-10
+```
+
+This writes two files to `output\`:
+- `discovery_2026-10-01_2026-10-31.xlsx`
+- `project_owners.draft.yaml`
+
+Fill in the owners in the draft file, including the logmon projects for Steve Dsouza, and copy those lines into `config\project_owners.yaml`. Then send me screenshots of these sheets: **Main Unlabelled SKUs**, **Cost Measures**, **Consumption Models** and **Label Keys**. They tell us whether the GSU, Gemini Enterprise and Vector Search rules catch the right rows.
+
+**4. Reproduce your October email (UTC days, same basis as your manual query)**
+
+```powershell
+.\.venv\Scripts\python.exe -m cost_reporter run --report-date 2026-10-31 --type monthly --day-boundary-tz UTC --no-email --no-history
+```
+
+**5. Check a normal IST report**
+
+```powershell
+.\.venv\Scripts\python.exe -m cost_reporter run --run-date 2026-11-23 --no-email --no-history
+```
+
+**6. Test email**
+
+```powershell
+.\.venv\Scripts\python.exe -m cost_reporter send-test --to your.name@company.com
+```
+
+Workbooks and email previews from steps 4 and 5 land in `output\`. If any command errors, send me the error text. Deployment comes after these all look right.
