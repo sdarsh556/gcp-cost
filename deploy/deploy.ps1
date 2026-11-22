@@ -1,0 +1,157 @@
+param(
+    [string]$ProjectId = "il-gcp-prj-aiagentspace-ss",
+    [string]$Region = "asia-south1",
+    [string]$BillingProject = "il-gcp-prj-billing-center",
+    [string]$BillingDataset = "billing_export",
+    [string]$JobName = "gcp-cost-reporter",
+    [string]$ServiceAccountName = "sa-gcp-cost-reporter",
+    [string]$SchedulerAccountName = "sa-gcp-cost-scheduler",
+    [string]$Schedule = "0 8 * * *",
+    [string]$TimeZone = "Asia/Kolkata",
+    [string]$Network = "",
+    [string]$Subnet = "",
+    [string]$ReportBucket = "",
+    [string]$SmtpPasswordSecret = "",
+    [switch]$SkipIam,
+    [switch]$SkipScheduler,
+    [switch]$DryRun
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$runtimeSa = "$ServiceAccountName@$ProjectId.iam.gserviceaccount.com"
+$schedulerSa = "$SchedulerAccountName@$ProjectId.iam.gserviceaccount.com"
+
+function Invoke-Cli {
+    param(
+        [string]$Description,
+        [string]$Exe,
+        [string[]]$Arguments,
+        [switch]$AllowFailure
+    )
+    Write-Host ""
+    Write-Host "== $Description"
+    Write-Host ("   " + $Exe + " " + ($Arguments -join " "))
+    if ($DryRun) { return $true }
+    & $Exe @Arguments | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        if ($AllowFailure) {
+            Write-Warning "Step did not succeed: $Description"
+            return $false
+        }
+        throw "Step failed: $Description"
+    }
+    return $true
+}
+
+function Test-Cli {
+    param([string]$Exe, [string[]]$Arguments)
+    if ($DryRun) { return $false }
+    & $Exe @Arguments *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+
+Invoke-Cli "Enable required APIs" "gcloud" @(
+    "services", "enable",
+    "run.googleapis.com", "cloudscheduler.googleapis.com", "cloudbuild.googleapis.com",
+    "artifactregistry.googleapis.com", "bigquery.googleapis.com", "iam.googleapis.com",
+    "--project", $ProjectId
+) | Out-Null
+
+foreach ($account in @(@($ServiceAccountName, "GCP cost reporter job"), @($SchedulerAccountName, "GCP cost reporter scheduler"))) {
+    $email = "$($account[0])@$ProjectId.iam.gserviceaccount.com"
+    if (Test-Cli "gcloud" @("iam", "service-accounts", "describe", $email, "--project", $ProjectId)) {
+        Write-Host ""
+        Write-Host "== Service account $email already exists"
+    } else {
+        Invoke-Cli "Create service account $email" "gcloud" @(
+            "iam", "service-accounts", "create", $account[0],
+            "--display-name", $account[1], "--project", $ProjectId
+        ) | Out-Null
+    }
+}
+
+if (-not $SkipIam) {
+    foreach ($role in @("roles/bigquery.user", "roles/logging.logWriter")) {
+        Invoke-Cli "Grant $role on $ProjectId to the job account" "gcloud" @(
+            "projects", "add-iam-policy-binding", $ProjectId,
+            "--member", "serviceAccount:$runtimeSa", "--role", $role, "--condition", "None", "--quiet"
+        ) | Out-Null
+    }
+
+    $granted = Invoke-Cli "Grant read access on the billing export dataset" "bq" @(
+        "add-iam-policy-binding",
+        "--member=serviceAccount:$runtimeSa",
+        "--role=roles/bigquery.dataViewer",
+        "$($BillingProject):$BillingDataset"
+    ) -AllowFailure
+    if (-not $granted) {
+        Write-Warning "Grant BigQuery Data Viewer on $BillingProject.$BillingDataset to $runtimeSa from the BigQuery console (dataset Sharing, Permissions)."
+    }
+
+    if ($ReportBucket) {
+        Invoke-Cli "Grant object access on gs://$ReportBucket" "gcloud" @(
+            "storage", "buckets", "add-iam-policy-binding", "gs://$ReportBucket",
+            "--member", "serviceAccount:$runtimeSa", "--role", "roles/storage.objectAdmin"
+        ) | Out-Null
+    }
+
+    if ($SmtpPasswordSecret) {
+        Invoke-Cli "Grant access to secret $SmtpPasswordSecret" "gcloud" @(
+            "secrets", "add-iam-policy-binding", $SmtpPasswordSecret,
+            "--member", "serviceAccount:$runtimeSa", "--role", "roles/secretmanager.secretAccessor",
+            "--project", $ProjectId
+        ) | Out-Null
+    }
+}
+
+$deployArgs = @(
+    "run", "jobs", "deploy", $JobName,
+    "--source", $root,
+    "--region", $Region,
+    "--project", $ProjectId,
+    "--service-account", $runtimeSa,
+    "--memory", "2Gi",
+    "--cpu", "1",
+    "--task-timeout", "1800s",
+    "--max-retries", "1",
+    "--set-env-vars", "CONFIG_DIR=/app/config,OUTPUT_DIR=/tmp/output,LOG_LEVEL=INFO",
+    "--quiet"
+)
+if ($SmtpPasswordSecret) {
+    $deployArgs += @("--set-secrets", "SMTP_PASSWORD=$($SmtpPasswordSecret):latest")
+}
+if ($Network -and $Subnet) {
+    $deployArgs += @("--network", $Network, "--subnet", $Subnet, "--vpc-egress", "private-ranges-only")
+}
+Invoke-Cli "Build and deploy the Cloud Run job" "gcloud" $deployArgs | Out-Null
+
+if (-not $SkipScheduler) {
+    Invoke-Cli "Allow the scheduler account to start the job" "gcloud" @(
+        "run", "jobs", "add-iam-policy-binding", $JobName,
+        "--region", $Region, "--project", $ProjectId,
+        "--member", "serviceAccount:$schedulerSa", "--role", "roles/run.invoker"
+    ) | Out-Null
+
+    $schedulerName = "$JobName-daily"
+    $uri = "https://run.googleapis.com/v2/projects/$ProjectId/locations/$Region/jobs/$($JobName):run"
+    $common = @(
+        "--location", $Region,
+        "--project", $ProjectId,
+        "--schedule", $Schedule,
+        "--time-zone", $TimeZone,
+        "--uri", $uri,
+        "--http-method", "POST",
+        "--oauth-service-account-email", $schedulerSa,
+        "--oauth-token-scope", "https://www.googleapis.com/auth/cloud-platform"
+    )
+    if (Test-Cli "gcloud" @("scheduler", "jobs", "describe", $schedulerName, "--location", $Region, "--project", $ProjectId)) {
+        Invoke-Cli "Update scheduler $schedulerName" "gcloud" (@("scheduler", "jobs", "update", "http", $schedulerName) + $common) | Out-Null
+    } else {
+        Invoke-Cli "Create scheduler $schedulerName" "gcloud" (@("scheduler", "jobs", "create", "http", $schedulerName) + $common) | Out-Null
+    }
+}
+
+Write-Host ""
+Write-Host "Done. To run once without email:"
+Write-Host "   gcloud run jobs execute $JobName --region $Region --project $ProjectId --args=run,--no-email"

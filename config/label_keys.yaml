@@ -1,0 +1,9 @@
+hierarchy:
+  portfolio: [portfolio, portfolio_name, portfolioname]
+  application: [app, app_name, appname, application, application_name, applicationname]
+  app_owner: [app_owner, appowner, application_owner, applicationowner]
+  team: [team, team_name, teamname]
+  env: [env, environment, envt, env_name, environment_name]
+
+ignored_prefixes: [goog_]
+ignored_keys: []

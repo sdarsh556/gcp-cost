@@ -1,0 +1,65 @@
+billing_export_table: il-gcp-prj-billing-center.billing_export.gcp_billing_export_resource_v1_011FE4_6CB7DB_CC1D46
+query_project: il-gcp-prj-aiagentspace-ss
+main_project: il-gcp-prj-aiagentspace-ss
+
+label_detail_projects:
+  - il-gcp-prj-biu-uat
+  - il-gcp-prj-biu-prod
+
+timezone: Asia/Kolkata
+cost_measure: cost_at_effective_price_default
+
+schedule:
+  lag_days: 2
+  month_report_day: 2
+  week_report_days:
+    9: [1, 7]
+    16: [8, 14]
+    23: [15, 21]
+
+query:
+  partition_filter: true
+  partition_buffer_days: 3
+  unlabelled_resource_limit: 500
+
+mandatory_labels: [portfolio, app_owner, team, env]
+
+genai:
+  services: [Vertex AI, Gemini API, Generative Language API]
+  token_units: [count, token, tokens]
+
+thresholds:
+  anomaly_ratio: 1.5
+  anomaly_min_amount: 5000
+  restatement_min_amount: 100
+  freshness_hours: 2
+  top_n: 25
+  max_data_rows: 400000
+
+management_footnote: "Note: These labels have been passed by the respective application teams. Kindly ask the respective teams to make the changes while making Vertex AI calls."
+
+email:
+  enabled: true
+  smtp_host: ""
+  smtp_port: 465
+  security: ssl
+  verify_tls: true
+  ca_file: ""
+  login: true
+  username: ""
+  sender: ""
+  to: []
+  cc: []
+  failure_to: []
+  subject_prefix: GCP Cost Report
+  attach_workbook: true
+  timeout_seconds: 60
+
+history:
+  enabled: true
+  dataset: il-gcp-prj-aiagentspace-ss.finops_reporting
+  location: asia-south1
+
+output:
+  local_dir: output
+  gcs_uri: ""

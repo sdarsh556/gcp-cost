@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+import dataclasses
+import logging
+import os
+import uuid
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+from . import queries
+from .analysis import Extras, Report, build_report
+from .attribute import attribute
+from .config import AppConfig, ConfigError
+from .discovery import portfolio_key_aliases
+from .excel import write_report
+from .history import HistoryData, HistoryStore
+from .mailer import build_message, render_email, render_failure, send_message
+from .normalize import LabelNormalizer
+from .periods import ReportPlan, build_plan, month_end
+
+log = logging.getLogger(__name__)
+
+TEXT_COLUMNS = ["project_id", "project_name", "service", "sku_id", "sku", "cost_type", "labels_json", "usage_unit"]
+NUMERIC_COLUMNS = ["usage_amount", "cost", "cost_eff_default", "cost_at_list", "credits", "row_count"]
+PACIFIC = "America/Los_Angeles"
+
+
+@dataclass
+class RunResult:
+    report: Report
+    workbook: Path
+    email_preview: Path
+    email_sent: bool
+    workbook_uri: str = ""
+
+
+def today_in(config: AppConfig) -> date:
+    return datetime.now(ZoneInfo(config.timezone)).date()
+
+
+def with_timezone(config: AppConfig, tz: str | None) -> AppConfig:
+    if not tz or tz == config.timezone:
+        return config
+    ZoneInfo(tz)
+    return dataclasses.replace(config, timezone=tz)
+
+
+def plan_for(config: AppConfig, run_date: date, report_type: str | None = None) -> ReportPlan:
+    return build_plan(run_date, config.lag_days, config.month_report_day, config.week_report_days, report_type)
+
+
+def prepare_facts(raw: pd.DataFrame, config: AppConfig) -> tuple[pd.DataFrame, LabelNormalizer]:
+    df = raw.copy()
+    for column in TEXT_COLUMNS:
+        if column not in df.columns:
+            df[column] = ""
+        df[column] = df[column].fillna("").astype(str)
+    df["labels_json"] = df["labels_json"].replace("", "[]")
+    df["cost_type"] = df["cost_type"].replace("", "regular")
+    for column in NUMERIC_COLUMNS:
+        if column not in df.columns:
+            df[column] = 0.0
+        df[column] = pd.to_numeric(df[column], errors="coerce").fillna(0.0).astype(float)
+    df["usage_date"] = pd.to_datetime(df["usage_date"])
+    if "max_export_time" in df.columns:
+        df["max_export_time"] = pd.to_datetime(df["max_export_time"], utc=True, errors="coerce")
+    else:
+        df["max_export_time"] = pd.NaT
+    df["amount"] = df[config.measure_column]
+    normalizer = LabelNormalizer(config)
+    df = normalizer.annotate(df)
+    df = attribute(df, config)
+    return df, normalizer
+
+
+def expected_hours(day: date, tz: str) -> tuple[int, datetime, datetime]:
+    zone = ZoneInfo(tz)
+    start = datetime(day.year, day.month, day.day, tzinfo=zone).astimezone(timezone.utc)
+    following = day + timedelta(days=1)
+    end = datetime(following.year, following.month, following.day, tzinfo=zone).astimezone(timezone.utc)
+    hour = start.replace(minute=0, second=0, microsecond=0)
+    if hour < start:
+        hour += timedelta(hours=1)
+    count = 0
+    while hour < end:
+        count += 1
+        hour += timedelta(hours=1)
+    return count, start, end
+
+
+def check_completeness(runner, config: AppConfig, plan: ReportPlan) -> dict:
+    params = queries.window_params(config, plan.report_day, plan.report_day)
+    frame = runner.query_df("completeness", queries.completeness(config), params)
+    expected, _, day_end = expected_hours(plan.report_day, config.timezone)
+    hours = int(frame.iloc[0]["hours_present"] or 0) if len(frame) else 0
+    max_export = frame.iloc[0]["max_export_time"] if len(frame) else None
+    stamp = None
+    if max_export is not None and not pd.isna(max_export):
+        stamp = pd.Timestamp(max_export)
+        if stamp.tzinfo is None:
+            stamp = stamp.tz_localize("UTC")
+    required = pd.Timestamp(day_end + timedelta(hours=float(config.thresholds.freshness_hours)))
+    fresh = stamp is not None and stamp >= required
+    status = "Complete" if hours >= expected and fresh else "Provisional"
+    parts = [f"{hours} of {expected} hourly windows present for {plan.report_day:%d %b %Y}"]
+    if not fresh:
+        parts.append("the export has not yet caught up with the end of the day")
+    return {
+        "status": status,
+        "hours_present": hours,
+        "hours_expected": expected,
+        "max_export_time": stamp,
+        "detail": "; ".join(parts),
+    }
+
+
+def collect_extras(runner, config: AppConfig, plan: ReportPlan) -> Extras:
+    extras = Extras()
+    start = min(p.start for p in plan.periods)
+    params = queries.window_params(config, start, plan.report_day)
+    params.update({"main_project": config.main_project, "portfolio_keys": portfolio_key_aliases(config)})
+    try:
+        extras.unlabelled_resources = runner.query_df("unlabelled_resources", queries.unlabelled_resources(config), params)
+    except Exception as exc:
+        log.warning("Unlabelled resource query failed: %s", exc)
+        extras.unlabelled_error = f"{type(exc).__name__}: {exc}"
+    try:
+        pacific_params = queries.window_params(config, plan.window_start, plan.window_end, tz=PACIFIC)
+        extras.pacific_daily = runner.query_df("pacific_daily", queries.pacific_daily(config), pacific_params)
+    except Exception as exc:
+        log.warning("Pacific-basis query failed: %s", exc)
+        extras.pacific_error = f"{type(exc).__name__}: {exc}"
+    try:
+        extras.completeness = check_completeness(runner, config, plan)
+    except Exception as exc:
+        log.warning("Completeness check failed: %s", exc)
+        extras.completeness = {"status": "Not checked", "detail": f"{type(exc).__name__}: {exc}"}
+    return extras
+
+
+def upload_to_gcs(path: Path, uri: str, report_day: date) -> str:
+    from google.cloud import storage
+
+    without_scheme = uri[len("gs://"):]
+    bucket_name, _, prefix = without_scheme.partition("/")
+    prefix = prefix.strip("/")
+    blob_name = "/".join(part for part in (prefix, f"{report_day:%Y}", f"{report_day:%m}", path.name) if part)
+    client = storage.Client()
+    client.bucket(bucket_name).blob(blob_name).upload_from_filename(str(path))
+    target = f"gs://{bucket_name}/{blob_name}"
+    log.info("Workbook archived to %s", target)
+    return target
+
+
+def resolve_output_dir(config: AppConfig, output_dir: str | None) -> Path:
+    return Path(output_dir or os.environ.get("OUTPUT_DIR") or config.output_dir)
+
+
+def generate(
+    config: AppConfig,
+    runner,
+    plan: ReportPlan,
+    output_dir: Path,
+    history: HistoryData | None = None,
+    extras: Extras | None = None,
+) -> tuple[Report, Path, Path]:
+    params = queries.window_params(config, plan.window_start, plan.window_end)
+    log.info(
+        "Building %s report for %s (window %s to %s, %s days)",
+        plan.report_type,
+        plan.describe(),
+        plan.window_start,
+        plan.window_end,
+        config.timezone,
+    )
+    raw = runner.query_df("extract_costs", queries.extract_costs(config), params)
+    facts, normalizer = prepare_facts(raw, config)
+    extras = extras if extras is not None else collect_extras(runner, config, plan)
+    report = build_report(facts, plan, config, extras, history, normalizer.variant_merges)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    workbook = write_report(report, output_dir / f"{report.file_stem}.xlsx")
+    _, html_body, _ = render_email(report)
+    preview = output_dir / f"{report.file_stem}_email.html"
+    preview.write_text(html_body, encoding="utf-8")
+    log.info("Workbook written to %s", workbook)
+    return report, workbook, preview
+
+
+def send_report_email(config: AppConfig, report: Report, workbook: Path) -> None:
+    missing = config.email.missing_fields()
+    if missing:
+        raise ConfigError("Email is enabled but these settings are empty in report.yaml: " + ", ".join(missing))
+    subject, html_body, text_body = render_email(report)
+    attachments = [workbook] if config.email.attach_workbook else []
+    message = build_message(config.email, subject, html_body, text_body, config.email.to, config.email.cc, attachments)
+    send_message(config.email, message, config.email.to + config.email.cc)
+
+
+def send_failure_email(config: AppConfig, run_date: date, error: str) -> None:
+    recipients = config.email.failure_to or config.email.to
+    if not config.email.enabled or not recipients or config.email.missing_fields():
+        return
+    subject, html_body, text_body = render_failure(config.email.subject_prefix, run_date, error)
+    message = build_message(config.email, subject, html_body, text_body, recipients)
+    send_message(config.email, message, recipients)
+
+
+def execute_run(
+    config: AppConfig,
+    run_date: date,
+    report_type: str | None = None,
+    send_email: bool = True,
+    use_history: bool = True,
+    force_email: bool = False,
+    output_dir: str | None = None,
+    runner=None,
+) -> RunResult:
+    if runner is None:
+        from .bq import BigQueryRunner
+
+        runner = BigQueryRunner(config.query_project)
+    plan = plan_for(config, run_date, report_type)
+    started = datetime.now(timezone.utc)
+    run_id = f"{run_date:%Y%m%d}-{plan.report_type}-{uuid.uuid4().hex[:8]}"
+
+    store = None
+    history = None
+    if use_history and config.history.enabled:
+        try:
+            store = HistoryStore(runner, config)
+            store.ensure()
+            history = store.load(run_date, month_end(plan.window_start))
+        except Exception as exc:
+            log.warning("Run history unavailable, continuing without it: %s", exc)
+            store, history = None, None
+
+    out_dir = resolve_output_dir(config, output_dir)
+    report, workbook, preview = generate(config, runner, plan, out_dir, history)
+
+    workbook_uri = ""
+    if config.output_gcs_uri:
+        try:
+            workbook_uri = upload_to_gcs(workbook, config.output_gcs_uri, plan.report_day)
+        except Exception as exc:
+            log.warning("Workbook archive to GCS failed: %s", exc)
+
+    email_sent = False
+    if send_email and config.email.enabled:
+        if store is not None and not force_email and store.already_sent(run_date, plan.report_type):
+            log.info("A %s report for %s was already emailed; skipping email (use --force-email to resend)", plan.report_type, run_date)
+        else:
+            send_report_email(config, report, workbook)
+            email_sent = True
+    elif not send_email:
+        log.info("Email skipped (--no-email)")
+
+    if store is not None:
+        try:
+            store.record(
+                {
+                    "run_id": run_id,
+                    "run_date": run_date,
+                    "report_type": plan.report_type,
+                    "report_day": plan.report_day,
+                    "status": "success",
+                    "grand_total": report.grand_totals.get(plan.main_period.label, 0.0),
+                    "email_sent": email_sent,
+                    "workbook_uri": workbook_uri or str(workbook),
+                    "config_fingerprint": config.fingerprint,
+                    "started_at": started,
+                    "finished_at": datetime.now(timezone.utc),
+                    "message": report.subject,
+                },
+                report.daily_totals,
+            )
+        except Exception as exc:
+            log.warning("Recording run history failed: %s", exc)
+
+    return RunResult(report=report, workbook=workbook, email_preview=preview, email_sent=email_sent, workbook_uri=workbook_uri)

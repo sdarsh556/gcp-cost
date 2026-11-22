@@ -1,0 +1,5 @@
+prod: [prod, production, prd]
+preprod: [preprod, pre_prod, pp, preproduction, pre_production]
+uat: [uat]
+sit: [sit]
+dev: [dev, development]

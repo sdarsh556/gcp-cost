@@ -1,0 +1,60 @@
+central_lines:
+  - id: gemini_enterprise
+    services: [Vertex AI Search, Gemini Enterprise, Agentspace]
+    line_item: Gemini Enterprise
+
+  - id: gsu
+    services: [Vertex AI]
+    sku_regex: '(?i)provisioned throughput|generative ai scale unit|\bgsu\b'
+    sku_ids: []
+    line_item: '{model} GSU'
+    fallback_line_item: Gemini GSU
+
+  - id: support
+    projects: any
+    services: [Support]
+    line_item: Support
+    include_labelled: true
+
+unlabelled_reassignments:
+  - id: vector_search
+    sku_regex: '(?i)vector search|matching engine'
+    owner: Sachin Thakkar
+    line_item: Vector Search
+
+  - id: bigquery
+    services: [BigQuery]
+    owner: Sachin Thakkar
+
+  - id: firestore
+    services: [Cloud Firestore, Firestore]
+    owner: Sachin Thakkar
+
+  - id: cloud_run
+    services: [Cloud Run]
+    owner: Sachin Thakkar
+
+  - id: cloud_storage
+    services: [Cloud Storage]
+    owner: Sachin Thakkar
+
+  - id: compute_engine
+    services: [Compute Engine]
+    owner: Sachin Thakkar
+
+  - id: backup_and_dr
+    services: [Backup and DR Service, Backup and DR]
+    owner: Prakash Choudhary
+
+  - id: cloud_logging
+    services: [Cloud Logging, Logging]
+    owner: Steve Dsouza
+
+  - id: cloud_pubsub
+    services: [Cloud Pub/Sub, Pub/Sub]
+    owner: Steve Dsouza
+
+labelled_line_items:
+  - id: vector_search
+    sku_regex: '(?i)vector search|matching engine'
+    line_item: Vector Search
