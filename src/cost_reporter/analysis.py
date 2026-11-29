@@ -18,6 +18,7 @@ from .attribute import (
     UNMAPPED_NAME,
     decide,
 )
+from . import new_labels
 from .config import AppConfig
 from .genai import classify_token_type, parse_model
 from .history import HistoryData
@@ -48,6 +49,7 @@ class Extras:
     pacific_daily: pd.DataFrame | None = None
     pacific_error: str | None = None
     completeness: dict | None = None
+    config_warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -859,6 +861,18 @@ def _label_quality(main: pd.DataFrame, included: pd.DataFrame, plan: ReportPlan,
     unmapped = included[(included["bucket"] == BUCKET_UNMAPPED)]
     if len(unmapped):
         frame = period_table(unmapped.assign(Project=unmapped["project_id"].replace("", "(account level)")), ["Project"], list(plan.periods))
+        unassigned = set(config.unassigned_projects)
+        frame.insert(
+            1,
+            "Reason",
+            frame["Project"].map(
+                lambda p: "No project ID (account-level charge)"
+                if p == "(account level)"
+                else "Owner left empty in project_owners.yaml"
+                if p in unassigned
+                else "Not in project_owners.yaml"
+            ),
+        )
         frame["Line to add in project_owners.yaml"] = frame["Project"].map(lambda p: f"{p}: <owner name>" if p != "(account level)" else "")
         blocks.append(Block(frame, title="Projects without an owner", money=[p.label for p in plan.periods]))
         amount = _sum(unmapped, main_period)
@@ -1103,9 +1117,12 @@ def build_report(
     team_sheet, multi_teams = _team_view(main, plan)
     quality_sheet, quality_flags = _label_quality(main, included, plan, config, normalizer_merges or {}, multi_teams)
 
-    flags: list[str] = []
+    label_checks = new_labels.compute(included, plan, config)
+
+    flags: list[str] = list(extras.config_warnings)
     if provisional:
         flags.append(f"Figures are provisional: {completeness.get('detail', 'the report day looks incomplete')}.")
+    flags.extend(new_labels.flags(label_checks))
     flags.extend(quality_flags)
     main_total = _sum(main, plan.main_period)
     unlabelled_total = _sum(included[included["bucket"] == BUCKET_UNLABELLED], plan.main_period)
@@ -1129,6 +1146,7 @@ def build_report(
         _movers(included, plan, config),
         _unlabelled(main, plan, config, extras),
         quality_sheet,
+        *([new_labels.build_sheet(label_checks, plan, config)] if label_checks else []),
         _reconciliation(facts, included, plan, config, extras, history, completeness),
         _allocation_audit(included, plan),
         _data_sheet(facts, config),
@@ -1150,4 +1168,5 @@ def build_report(
         grand_totals=grand_totals,
         subject=subject,
         file_stem=stem,
+        extra={"new_labels": label_checks},
     )

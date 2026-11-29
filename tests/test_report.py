@@ -41,7 +41,10 @@ def build(config, run_date, tmp_path, report_type=None):
 def test_workbook_and_totals(config, tmp_path, run_date):
     report, workbook, preview = build(config, run_date, tmp_path)
     assert workbook.exists() and preview.exists()
-    assert load_workbook(workbook, read_only=True).sheetnames == EXPECTED_SHEETS
+    expected = list(EXPECTED_SHEETS)
+    if report.plan.report_type != "monthly":
+        expected.insert(expected.index("Label Quality") + 1, "New Labels")
+    assert load_workbook(workbook, read_only=True).sheetnames == expected
 
     labels = [p.label for p in report.plan.periods]
     grand = [row for row in report.management if row.kind == "grand"]
@@ -81,6 +84,7 @@ def test_email_render_and_message(config, tmp_path):
     subject, html_body, text_body = render_email(report)
     assert subject == "GCP Cost Report | 21 Nov 2026 | Week 15-21 Nov 2026 | MTD 01-21 Nov 2026"
     assert "Grand Total" in html_body and "Grand Total" in text_body
+    assert "New labels" in html_body and "Week check" in html_body and "Day check" in html_body
     assert all(ord(ch) < 0x2000 for ch in html_body + text_body)
     email = EmailConfig(smtp_host="smtp.example.internal", sender="reports@example.com", username="reports@example.com", to=["a@example.com"])
     message = build_message(email, subject, html_body, text_body, ["a@example.com"], ["b@example.com"], [workbook])

@@ -160,6 +160,40 @@ def resolve_output_dir(config: AppConfig, output_dir: str | None) -> Path:
     return Path(output_dir or os.environ.get("OUTPUT_DIR") or config.output_dir)
 
 
+def owner_mapping_warnings(config: AppConfig, output_dir: Path) -> list[str]:
+    import yaml
+
+    if config.source.startswith("gs://"):
+        source = config.source.rstrip("/") + "/project_owners.yaml"
+    else:
+        source = str(Path(config.source) / "project_owners.yaml")
+    log.info("Owner mappings: %d projects loaded from %s", len(config.project_owners), source)
+    warnings = []
+    if config.unassigned_projects:
+        warnings.append(
+            f"{len(config.unassigned_projects)} project(s) have an empty owner in project_owners.yaml: {', '.join(config.unassigned_projects[:10])}."
+        )
+    draft = output_dir / "project_owners.draft.yaml"
+    if draft.exists():
+        try:
+            entries = yaml.safe_load(draft.read_text(encoding="utf-8")) or {}
+        except yaml.YAMLError:
+            entries = {}
+        missing = [
+            str(pid).strip()
+            for pid, owner in entries.items()
+            if owner is not None and str(owner).strip() and str(pid).strip() not in config.project_owners and str(pid).strip() != config.main_project
+        ]
+        if missing:
+            message = (
+                f"{len(missing)} project owner(s) are filled in {draft} but not in {source}; that file is the only one the report reads. "
+                f"Copy them across: {', '.join(missing[:10])}{' and more' if len(missing) > 10 else ''}."
+            )
+            log.warning(message)
+            warnings.append(message)
+    return warnings
+
+
 def generate(
     config: AppConfig,
     runner,
@@ -180,6 +214,7 @@ def generate(
     raw = runner.query_df("extract_costs", queries.extract_costs(config), params)
     facts, normalizer = prepare_facts(raw, config)
     extras = extras if extras is not None else collect_extras(runner, config, plan)
+    extras.config_warnings = owner_mapping_warnings(config, output_dir)
     report = build_report(facts, plan, config, extras, history, normalizer.variant_merges)
     output_dir.mkdir(parents=True, exist_ok=True)
     workbook = write_report(report, output_dir / f"{report.file_stem}.xlsx")

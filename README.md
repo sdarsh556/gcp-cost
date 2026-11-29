@@ -102,7 +102,7 @@ Discovery runs read-only queries against October:
 
 It writes `output\discovery_2026-10-01_2026-10-31.xlsx` and `output\project_owners.draft.yaml`. Check these sheets:
 
-- **Projects:** fill in owners for unmapped projects, including the logmon projects. Copy the lines into `config\project_owners.yaml`.
+- **Projects:** fill in owners for unmapped projects, including the logmon projects. Copy the lines into `config\project_owners.yaml`. The report reads only that file, not the draft in `output\`; if the draft holds owners that the config file lacks, every run warns about it.
 - **Main Unlabelled SKUs:** confirm that the GSU, Gemini Enterprise and Vector Search SKUs land on the intended lines. If a GSU SKU is not caught, add its SKU ID to `sku_ids` under the `gsu` rule.
 - **Cost Measures** and **Consumption Models:** any difference between `cost` and `cost_at_effective_price_default` needs a decision before go-live.
 - **Label Keys:** add any portfolio, app, team or env variants that show as independent.
@@ -212,7 +212,8 @@ To re-run a past day without touching history:
 | Daily Trend | Daily cost by owner and by service, with a chart |
 | Movers and Anomalies | Largest changes, spikes against the 7-day average, first-seen items |
 | Unlabelled | Unlabelled main-project cost, where it was attributed, and the top resources |
-| Label Quality | Mandatory label compliance, merges, suggested aliases, conflicts, unmapped projects |
+| Label Quality | Mandatory label compliance, merges, suggested aliases, conflicts, unmapped projects with the reason |
+| New Labels | Labels (main project and BIU) new on the report day vs the day before, and on weekly runs new in the week vs the previous 7 days. Not produced for monthly runs |
 | Reconciliation | Cost measures side by side, excluded rows, Pacific-day totals for console comparison, late data |
 | Allocation Audit | Cost by attribution method and rule |
 | Data | Flat daily table for your own pivots |

@@ -75,6 +75,34 @@ def _headline_table(report) -> str:
     return "".join(parts)
 
 
+def _new_labels_html(report) -> str:
+    from ..new_labels import email_rows
+
+    checks = report.extra.get("new_labels") or []
+    if not checks:
+        return ""
+    parts = [f'<p style="{FONT} font-weight: bold;">New labels</p>']
+    columns = ["Label key", "Label value", "Portfolio", "Cost", "Seen earlier"]
+    for check in checks:
+        parts.append(f'<p style="{FONT}">{_e(check.name)} check, {_e(check.headline)}</p>')
+        rows = email_rows(check)
+        if not rows:
+            continue
+        parts.append(f'<table style="border-collapse: collapse; {FONT}"><tr>')
+        parts.append("".join(f'<th style="{HEADER}">{"Cost (&#8377;)" if c == "Cost" else _e(c)}</th>' for c in columns))
+        parts.append("</tr>")
+        for row in rows:
+            parts.append("<tr>")
+            for column in columns:
+                style = NUMBER if column == "Cost" else CELL
+                parts.append(f'<td style="{style}">{_e(row[column])}</td>')
+            parts.append("</tr>")
+        parts.append("</table>")
+        if check.count > len(rows):
+            parts.append(f'<p style="{FONT} color: #595959;">{check.count - len(rows)} more on the New Labels sheet.</p>')
+    return "".join(parts)
+
+
 def _intro(report) -> str:
     plan = report.plan
     if plan.report_type == "monthly":
@@ -99,6 +127,7 @@ def render_email(report) -> tuple[str, str, str]:
         f"<p></p>"
         f"{_management_table(report)}"
         f"{footnote}"
+        f"{_new_labels_html(report)}"
         f'<p style="{FONT} font-weight: bold;">Points to review</p>'
         f'<ul style="{FONT}">{flag_html}</ul>'
         f'<p style="{FONT} color: #595959;">Data completeness: {_e(status)}. The attached workbook contains the full analysis. '
@@ -114,6 +143,11 @@ def render_email(report) -> tuple[str, str, str]:
     for row in report.management:
         values = " | ".join(format_inr(row.values.get(label, 0.0)) for label in labels)
         lines.append(f"{row.group} | {row.line} | {values}")
+    checks = report.extra.get("new_labels") or []
+    if checks:
+        lines.append("")
+        lines.append("New labels:")
+        lines.extend(f"- {check.name} check, {check.headline}" for check in checks)
     lines.append("")
     lines.append("Points to review:")
     lines.extend(f"- {flag}" for flag in flags or ["No data-quality issues detected."])

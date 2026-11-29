@@ -180,6 +180,11 @@ class AppConfig:
     line_item_rules: list[LineItemRule]
     source: str = ""
     fingerprint: str = ""
+    unassigned_projects: list[str] = field(default_factory=list)
+
+    @property
+    def label_projects(self) -> list[str]:
+        return [self.main_project] + [p for p in self.label_detail_projects if p != self.main_project]
 
     @property
     def measure_column(self) -> str:
@@ -385,8 +390,10 @@ def load_config(location: str | None = None) -> AppConfig:
     }
 
     project_owners: dict[str, str] = {}
+    unassigned_projects: list[str] = []
     for project_id, owner in owners_raw.items():
         if owner is None or str(owner).strip() == "":
+            unassigned_projects.append(str(project_id).strip())
             continue
         project_id = str(project_id).strip()
         if project_id == main_project:
@@ -490,4 +497,5 @@ def load_config(location: str | None = None) -> AppConfig:
         line_item_rules=line_item_rules,
         source=source,
         fingerprint=digest.hexdigest()[:12],
+        unassigned_projects=unassigned_projects,
     )

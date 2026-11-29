@@ -132,7 +132,9 @@ def _cmd_validate(config) -> int:
     print(f"Configuration loaded from {config.source} (version {config.fingerprint})")
     print(f"  Billing table:            {config.billing_table}")
     print(f"  Label-driven project:     {config.main_project}")
-    print(f"  Owner-attached projects:  {len(config.project_owners)}")
+    print(f"  Owner-attached projects:  {len(config.project_owners)} (read from project_owners.yaml in that folder)")
+    if config.unassigned_projects:
+        print(f"  Projects with no owner:   {', '.join(config.unassigned_projects)}")
     print(f"  Label sheet projects:     {', '.join(config.label_detail_projects) or 'none'}")
     print(f"  Central rules:            {', '.join(r.id for r in config.central_rules)}")
     print(f"  Reassignment rules:       {', '.join(r.id for r in config.reassign_rules)}")

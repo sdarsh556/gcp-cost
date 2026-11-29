@@ -23,6 +23,8 @@ RATAN = {"portfolio": "ratan_saxena", "app_owner": "neha_k", "team": "motor_ai",
 RATAN_TITLE = {"portfolio": "Ratan Saxena", "application_owner": "vikram_r", "team": "health_ai", "env": "PROD"}
 YATISH = {"portfolio": "yatish_bhatia", "app_owner": "rohit_m", "team": "underwriting_ai", "env": "prod", "data_type": "pii"}
 YATISH_VARIANT = {"portfolio": "YatishBhatia", "app_owner": "rohit_m", "team": "underwriting_ai", "env": "uat", "data_type": "non_pii"}
+SACHIN_NEW_TEAM = {"portfolio": "sachin_thakkar", "app_owner": "amit_shah", "team": "claims_genai_v2", "env": "prod"}
+YATISH_WEEKEND = {"portfolio": "yatish_bhatia", "app_owner": "rohit_m", "team": "underwriting_ai", "env": "prod", "data_type": "batch"}
 IMRAN = {"portfolio": "imran_kazi", "app_owner": "imran_kazi", "team": "fraud_ai", "env": "dev"}
 TYPO = {"portfolio": "ratan_saxsena", "team": "motor_ai", "env": "prod", "app_owner": "neha_k"}
 SIVA = {"portfolio": "siva_subramaniam", "team": "geo_ai", "env": "uat", "app_owner": "siva_s"}
@@ -136,6 +138,12 @@ def generate_sample_raw(start: date, end: date, seed: int = 7) -> pd.DataFrame:
         if day >= date(2026, 11, 10):
             volume = 3.0e7 * rng.uniform(0.8, 1.2)
             add(MAIN, IMRAN, FLASH_IN[0], FLASH_IN[1], FLASH_IN[2], volume, volume * FLASH_IN[3])
+        if day >= date(2026, 11, 20):
+            volume = 2.0e7 * rng.uniform(0.8, 1.2)
+            add(MAIN, SACHIN_NEW_TEAM, FLASH_IN[0], FLASH_IN[1], FLASH_IN[2], volume, volume * FLASH_IN[3])
+        if day.weekday() >= 5:
+            volume = 1.0e7 * rng.uniform(0.8, 1.2)
+            add(MAIN, YATISH_WEEKEND, FLASH_IN[0], FLASH_IN[1], FLASH_IN[2], volume, volume * FLASH_IN[3])
 
         for project, labels, service, sku, unit, base in FIXED_STREAMS:
             factor = 1.0 if service in ("Vertex AI Search", "Support") or "Provisioned Throughput" in sku else growth * rng.uniform(0.92, 1.08)
