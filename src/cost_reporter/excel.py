@@ -261,7 +261,7 @@ def _write_management(workbook: xlsxwriter.Workbook, formats: Formats, report) -
     sheet.fit_to_pages(1, 0)
 
 
-def write_report(report, path: Path) -> Path:
+def write_report(report, path: Path, exclude: tuple[str, ...] = ()) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     workbook = xlsxwriter.Workbook(str(path), {"nan_inf_to_errors": True, "remove_timezone": True})
     workbook.set_properties({"title": report.subject, "subject": "GCP cost report", "author": "gcp-cost-reporter"})
@@ -269,6 +269,8 @@ def write_report(report, path: Path) -> Path:
     write_blocks(workbook, formats, report.summary, title="GCP Cost Report", subtitle=report.subject)
     _write_management(workbook, formats, report)
     for sheet in report.sheets:
+        if sheet.name in exclude:
+            continue
         write_blocks(workbook, formats, sheet)
     workbook.close()
     return path

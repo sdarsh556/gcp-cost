@@ -111,6 +111,7 @@ class EmailConfig:
     failure_to: list[str] = field(default_factory=list)
     subject_prefix: str = "GCP Cost Report"
     attach_workbook: bool = True
+    max_attachment_mb: float = 5.0
     timeout_seconds: int = 60
 
     def missing_fields(self) -> list[str]:

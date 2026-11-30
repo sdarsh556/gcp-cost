@@ -26,8 +26,13 @@ def test_gsu_unlabelled_is_central(config):
     assert (bucket, line, rule) == (BUCKET_CENTRAL, "Gemini 3.5 Flash GSU", "gsu")
 
 
-def test_gsu_without_model_uses_fallback(config):
-    assert run(config, MAIN, "Vertex AI", "Provisioned Throughput commitment")[2] == "Gemini GSU"
+def test_gsu_without_model_in_sku_uses_configured_name(config):
+    assert run(config, MAIN, "Vertex AI", "Provisioned Throughput commitment")[2] == "Gemini 3.5 Flash GSU"
+
+
+def test_gemini_enterprise_without_project_is_central(config):
+    bucket, _, line, rule = run(config, "", "Vertex AI Search", "Gemini Enterprise Standard")
+    assert (bucket, line, rule) == (BUCKET_CENTRAL, "Gemini Enterprise", "gemini_enterprise")
 
 
 def test_labelled_row_never_moved_to_central(config):

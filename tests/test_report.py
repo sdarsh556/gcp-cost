@@ -72,6 +72,22 @@ def test_management_view_content(config, tmp_path):
     assert unlabelled_vertex and all("Provisioned" not in row.line for row in unlabelled_vertex)
 
 
+def test_email_workbook_excludes_data_and_respects_limit(config, tmp_path):
+    import dataclasses
+
+    from cost_reporter.pipeline import attachment_status
+
+    report, full, _ = build(config, date(2026, 11, 22), tmp_path)
+    email_workbook = report.extra["email_workbook"]
+    assert "Data" in load_workbook(full, read_only=True).sheetnames
+    assert "Data" not in load_workbook(email_workbook, read_only=True).sheetnames
+    assert email_workbook.stat().st_size < full.stat().st_size
+    assert attachment_status(config, email_workbook)[0] is True
+    tiny = dataclasses.replace(config, email=dataclasses.replace(config.email, max_attachment_mb=0.001))
+    attach, note = attachment_status(tiny, email_workbook)
+    assert attach is False and "not attached" in note
+
+
 def test_monthly_report_has_single_period(config, tmp_path):
     report, _, _ = build(config, date(2026, 12, 2), tmp_path)
     assert report.plan.report_type == "monthly"

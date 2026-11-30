@@ -112,8 +112,9 @@ def _intro(report) -> str:
     return f"Please find below the GCP cost for {plan.period('day').label} and month to date ({plan.period('mtd').label})."
 
 
-def render_email(report) -> tuple[str, str, str]:
+def render_email(report, attachment: tuple[bool, str] | None = None) -> tuple[str, str, str]:
     config = report.config
+    attachment_note = attachment[1] if attachment else "The attached workbook contains the full analysis."
     basis = f"Usage cost in INR on {config.timezone} days, before credits; tax and adjustments excluded."
     flags = report.flags
     flag_html = "".join(f"<li>{_e(flag)}</li>" for flag in flags) or "<li>No data-quality issues detected.</li>"
@@ -130,7 +131,7 @@ def render_email(report) -> tuple[str, str, str]:
         f"{_new_labels_html(report)}"
         f'<p style="{FONT} font-weight: bold;">Points to review</p>'
         f'<ul style="{FONT}">{flag_html}</ul>'
-        f'<p style="{FONT} color: #595959;">Data completeness: {_e(status)}. The attached workbook contains the full analysis. '
+        f'<p style="{FONT} color: #595959;">Data completeness: {_e(status)}. {_e(attachment_note)} '
         f"This report was generated automatically.</p>"
         f"</body></html>"
     )

@@ -53,6 +53,7 @@ email:
   failure_to: []
   subject_prefix: GCP Cost Report
   attach_workbook: true
+  max_attachment_mb: 5
   timeout_seconds: 60
 
 history:

@@ -1,5 +1,6 @@
 central_lines:
   - id: gemini_enterprise
+    projects: any
     services: [Vertex AI Search, Gemini Enterprise, Agentspace]
     line_item: Gemini Enterprise
 
@@ -7,8 +8,7 @@ central_lines:
     services: [Vertex AI]
     sku_regex: '(?i)provisioned throughput|generative ai scale unit|\bgsu\b'
     sku_ids: []
-    line_item: '{model} GSU'
-    fallback_line_item: Gemini GSU
+    line_item: Gemini 3.5 Flash GSU
 
   - id: support
     projects: any

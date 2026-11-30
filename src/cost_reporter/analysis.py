@@ -1020,7 +1020,8 @@ def _allocation_audit(included: pd.DataFrame, plan: ReportPlan) -> Sheet:
     )
 
 
-def _data_sheet(facts: pd.DataFrame, config: AppConfig) -> Sheet:
+def _data_sheet(facts: pd.DataFrame, plan: ReportPlan, config: AppConfig) -> Sheet:
+    facts = facts.loc[_mask(facts, plan.month_period)]
     columns = {
         "usage_date": "Date",
         "project_id": "Project",
@@ -1053,7 +1054,7 @@ def _data_sheet(facts: pd.DataFrame, config: AppConfig) -> Sheet:
     frame = facts[list(columns)].rename(columns=columns).copy()
     frame["Date"] = pd.to_datetime(frame["Date"]).dt.date
     frame = frame.sort_values(["Date", "Usage cost"], ascending=[True, False])
-    note = "One row per day, project, SKU and label set within the analysis window."
+    note = f"One row per day, project, SKU and label set, {plan.month_period.start:%d %b %Y} to {plan.month_period.end:%d %b %Y}."
     limit = config.thresholds.max_data_rows
     if len(frame) > limit:
         frame = frame.tail(limit)
@@ -1149,7 +1150,7 @@ def build_report(
         *([new_labels.build_sheet(label_checks, plan, config)] if label_checks else []),
         _reconciliation(facts, included, plan, config, extras, history, completeness),
         _allocation_audit(included, plan),
-        _data_sheet(facts, config),
+        _data_sheet(facts, plan, config),
     ]
     subject, stem = _subject(plan, config, provisional)
     grand_totals = {p.label: _sum(included, p) for p in plan.periods}

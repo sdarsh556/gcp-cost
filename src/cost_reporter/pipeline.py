@@ -217,20 +217,47 @@ def generate(
     extras.config_warnings = owner_mapping_warnings(config, output_dir)
     report = build_report(facts, plan, config, extras, history, normalizer.variant_merges)
     output_dir.mkdir(parents=True, exist_ok=True)
-    workbook = write_report(report, output_dir / f"{report.file_stem}.xlsx")
-    _, html_body, _ = render_email(report)
+    workbook = write_report(report, output_dir / f"{report.file_stem}_full.xlsx")
+    email_workbook = write_report(report, output_dir / f"{report.file_stem}.xlsx", exclude=EMAIL_EXCLUDED_SHEETS)
+    report.extra["email_workbook"] = email_workbook
+    _, html_body, _ = render_email(report, attachment_status(config, email_workbook))
     preview = output_dir / f"{report.file_stem}_email.html"
     preview.write_text(html_body, encoding="utf-8")
-    log.info("Workbook written to %s", workbook)
+    log.info("Full workbook written to %s (%.1f MB)", workbook, _size_mb(workbook))
+    log.info("Email workbook written to %s (%.1f MB)", email_workbook, _size_mb(email_workbook))
     return report, workbook, preview
+
+
+EMAIL_EXCLUDED_SHEETS = ("Data",)
+
+
+def _size_mb(path: Path) -> float:
+    return path.stat().st_size / (1024 * 1024)
+
+
+def attachment_status(config: AppConfig, email_workbook: Path) -> tuple[bool, str]:
+    if not config.email.attach_workbook:
+        return False, "The workbook is not attached; it is saved by the job."
+    size = _size_mb(email_workbook)
+    limit = config.email.max_attachment_mb
+    if limit and size > limit:
+        return False, (
+            f"The workbook ({size:.1f} MB) is larger than the {limit:g} MB attachment limit, so it is not attached; "
+            f"it is saved by the job as {email_workbook.name}."
+        )
+    return True, "The attached workbook contains the full analysis. The day-level Data sheet is only in the full workbook saved by the job."
 
 
 def send_report_email(config: AppConfig, report: Report, workbook: Path) -> None:
     missing = config.email.missing_fields()
     if missing:
         raise ConfigError("Email is enabled but these settings are empty in report.yaml: " + ", ".join(missing))
-    subject, html_body, text_body = render_email(report)
-    attachments = [workbook] if config.email.attach_workbook else []
+    email_workbook = report.extra.get("email_workbook", workbook)
+    attach, note = attachment_status(config, email_workbook)
+    if not attach and config.email.attach_workbook:
+        log.warning("Email workbook is %.1f MB, over the %g MB limit; sending without attachment", _size_mb(email_workbook), config.email.max_attachment_mb)
+    subject, html_body, text_body = render_email(report, (attach, note))
+    attachments = [email_workbook] if attach else []
     message = build_message(config.email, subject, html_body, text_body, config.email.to, config.email.cc, attachments)
     send_message(config.email, message, config.email.to + config.email.cc)
 
