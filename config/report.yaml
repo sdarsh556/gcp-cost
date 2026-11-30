@@ -26,7 +26,27 @@ mandatory_labels: [portfolio, app_owner, team, env]
 
 genai:
   services: [Vertex AI, Gemini API, Generative Language API]
-  token_units: [count, token, tokens]
+  token_units: [count, token, tokens, requests]
+
+gsu:
+  enabled: true
+  project: il-gcp-prj-aiagentspace-ss
+  location: asia-south1
+  model_id: gemini-3.5-flash
+  billing_sku_match: gemini 3.5 flash
+  billing_sku_exclude_regex: '(?i)flash[\s-]*lite'
+  commitment_end: 2027-01-26
+  scenario_max_gsus: 10
+  token_weights:
+    input: 1.0
+    cached_input: 0.1
+    output: 6.0
+    thinking: 6.0
+  headroom_tolerance_units: 0
+  classification_min_tokens: 1000000
+  shared_only_share: 0.8
+  fallback_gsus: 6
+  fallback_tokens_per_second_per_gsu: 675
 
 thresholds:
   anomaly_ratio: 1.5
@@ -35,6 +55,7 @@ thresholds:
   freshness_hours: 2
   top_n: 25
   max_data_rows: 400000
+  token_spike_min_tokens: 50000000
 
 management_footnote: "Note: These labels have been passed by the respective application teams. Kindly ask the respective teams to make the changes while making Vertex AI calls."
 

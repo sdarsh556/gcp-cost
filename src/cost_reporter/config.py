@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -134,6 +135,28 @@ class HistoryConfig:
     location: str = "asia-south1"
 
 
+DEFAULT_TOKEN_WEIGHTS = {"input": 1.0, "cached_input": 0.1, "output": 6.0, "thinking": 6.0}
+
+
+@dataclass
+class GsuConfig:
+    enabled: bool = True
+    project: str = ""
+    location: str = "asia-south1"
+    model_id: str = "gemini-3.5-flash"
+    billing_sku_match: str = "gemini 3.5 flash"
+    billing_sku_exclude_regex: str = r"(?i)flash[\s-]*lite"
+    commitment_end: object = None
+    scenario_max_gsus: int = 10
+    gsu_cost_per_gsu_day: float | None = None
+    token_weights: dict = field(default_factory=lambda: dict(DEFAULT_TOKEN_WEIGHTS))
+    headroom_tolerance_units: float = 0.0
+    classification_min_tokens: float = 1_000_000.0
+    shared_only_share: float = 0.8
+    fallback_gsus: float = 6.0
+    fallback_tokens_per_second_per_gsu: float = 675.0
+
+
 @dataclass
 class Thresholds:
     anomaly_ratio: float = 1.5
@@ -142,6 +165,7 @@ class Thresholds:
     freshness_hours: float = 2.0
     top_n: int = 25
     max_data_rows: int = 400000
+    token_spike_min_tokens: float = 50_000_000.0
 
 
 @dataclass
@@ -182,6 +206,7 @@ class AppConfig:
     source: str = ""
     fingerprint: str = ""
     unassigned_projects: list[str] = field(default_factory=list)
+    gsu: GsuConfig = field(default_factory=GsuConfig)
 
     @property
     def label_projects(self) -> list[str]:
@@ -459,6 +484,27 @@ def load_config(location: str | None = None) -> AppConfig:
             continue
         line_item_rules.append(LineItemRule(rule_id, _matcher(spec, where, errors), str(spec["line_item"]).strip()))
 
+    gsu_raw = report.get("gsu") or {}
+    gsu = GsuConfig(**{k: v for k, v in gsu_raw.items() if k in GsuConfig.__dataclass_fields__ and k != "token_weights"})
+    weights = dict(DEFAULT_TOKEN_WEIGHTS)
+    for key, value in (gsu_raw.get("token_weights") or {}).items():
+        if key not in DEFAULT_TOKEN_WEIGHTS:
+            errors.append(f"report.yaml: gsu.token_weights key {key!r} must be one of {list(DEFAULT_TOKEN_WEIGHTS)}")
+            continue
+        try:
+            weights[key] = float(value)
+        except (TypeError, ValueError):
+            errors.append(f"report.yaml: gsu.token_weights.{key} must be a number")
+    gsu.token_weights = weights
+    gsu.project = str(gsu.project or main_project).strip()
+    if gsu.billing_sku_exclude_regex:
+        _compile(gsu.billing_sku_exclude_regex, "report.yaml gsu.billing_sku_exclude_regex", errors)
+    if gsu.commitment_end is not None and not hasattr(gsu.commitment_end, "year"):
+        try:
+            gsu.commitment_end = datetime.strptime(str(gsu.commitment_end), "%Y-%m-%d").date()
+        except ValueError:
+            errors.append("report.yaml: gsu.commitment_end must be a date in YYYY-MM-DD format")
+
     if errors:
         raise ConfigError("Configuration errors:\n  - " + "\n  - ".join(errors))
 
@@ -477,7 +523,7 @@ def load_config(location: str | None = None) -> AppConfig:
         unlabelled_resource_limit=int(query.get("unlabelled_resource_limit", 500)),
         mandatory_labels=[normalize_token(k) for k in _as_list(report.get("mandatory_labels") or ["portfolio", "app_owner", "team", "env"])],
         genai_services=[s.strip().lower() for s in _as_list(genai.get("services") or ["Vertex AI"])],
-        token_units=[s.strip().lower() for s in _as_list(genai.get("token_units") or ["count"])],
+        token_units=[s.strip().lower() for s in _as_list(genai.get("token_units") or ["count", "token", "tokens", "requests"])],
         thresholds=thresholds,
         management_footnote=str(report.get("management_footnote") or ""),
         email=email,
@@ -499,4 +545,5 @@ def load_config(location: str | None = None) -> AppConfig:
         source=source,
         fingerprint=digest.hexdigest()[:12],
         unassigned_projects=unassigned_projects,
+        gsu=gsu,
     )

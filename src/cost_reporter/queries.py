@@ -50,6 +50,7 @@ WITH base AS (
     IFNULL(cost_type, 'regular') AS cost_type,
     {LABELS_JSON} AS labels_json,
     IFNULL(usage.unit, '') AS usage_unit,
+    IFNULL(usage.pricing_unit, '') AS pricing_unit,
     IFNULL(usage.amount, 0) AS usage_amount,
     {COST} AS cost,
     {COST_EFF} AS cost_eff_default,
@@ -69,6 +70,7 @@ SELECT
   cost_type,
   labels_json,
   usage_unit,
+  pricing_unit,
   SUM(usage_amount) AS usage_amount,
   SUM(cost) AS cost,
   SUM(cost_eff_default) AS cost_eff_default,
@@ -77,7 +79,46 @@ SELECT
   COUNT(*) AS row_count,
   MAX(export_time) AS max_export_time
 FROM base
-GROUP BY usage_date, project_id, service, sku_id, sku, cost_type, labels_json, usage_unit
+GROUP BY usage_date, project_id, service, sku_id, sku, cost_type, labels_json, usage_unit, pricing_unit
+"""
+
+
+def hourly_model_usage(config: AppConfig) -> str:
+    return f"""
+WITH base AS (
+  SELECT
+    TIMESTAMP_TRUNC(usage_start_time, HOUR) AS usage_hour,
+    IFNULL(location.region, '') AS region,
+    IFNULL(sku.id, '') AS sku_id,
+    IFNULL(sku.description, '') AS sku,
+    IFNULL(usage.unit, '') AS usage_unit,
+    IFNULL(usage.pricing_unit, '') AS pricing_unit,
+    {LABELS_JSON} AS labels_json,
+    IFNULL(usage.amount, 0) AS usage_amount,
+    {COST} AS cost,
+    {COST_EFF} AS cost_eff_default,
+    {COST_LIST} AS cost_at_list
+  FROM {_table(config)}
+  WHERE {_where(config)}
+    AND project.id = @gsu_project
+    AND IFNULL(cost_type, 'regular') = 'regular'
+    AND LOWER(IFNULL(service.description, '')) IN UNNEST(@genai_services)
+    AND LOWER(IFNULL(sku.description, '')) LIKE @sku_like
+)
+SELECT
+  usage_hour,
+  region,
+  sku_id,
+  sku,
+  usage_unit,
+  pricing_unit,
+  labels_json,
+  SUM(usage_amount) AS usage_amount,
+  SUM(cost) AS cost,
+  SUM(cost_eff_default) AS cost_eff_default,
+  SUM(cost_at_list) AS cost_at_list
+FROM base
+GROUP BY usage_hour, region, sku_id, sku, usage_unit, pricing_unit, labels_json
 """
 
 

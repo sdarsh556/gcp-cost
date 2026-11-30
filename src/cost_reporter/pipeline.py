@@ -17,6 +17,7 @@ from .attribute import attribute
 from .config import AppConfig, ConfigError
 from .discovery import portfolio_key_aliases
 from .excel import write_report
+from .gsu import GsuInputs, hour_window
 from .history import HistoryData, HistoryStore
 from .mailer import build_message, render_email, render_failure, send_message
 from .normalize import LabelNormalizer
@@ -24,7 +25,7 @@ from .periods import ReportPlan, build_plan, month_end
 
 log = logging.getLogger(__name__)
 
-TEXT_COLUMNS = ["project_id", "project_name", "service", "sku_id", "sku", "cost_type", "labels_json", "usage_unit"]
+TEXT_COLUMNS = ["project_id", "project_name", "service", "sku_id", "sku", "cost_type", "labels_json", "usage_unit", "pricing_unit"]
 NUMERIC_COLUMNS = ["usage_amount", "cost", "cost_eff_default", "cost_at_list", "credits", "row_count"]
 PACIFIC = "America/Los_Angeles"
 
@@ -118,7 +119,7 @@ def check_completeness(runner, config: AppConfig, plan: ReportPlan) -> dict:
     }
 
 
-def collect_extras(runner, config: AppConfig, plan: ReportPlan) -> Extras:
+def collect_extras(runner, config: AppConfig, plan: ReportPlan, monitoring=None) -> Extras:
     extras = Extras()
     start = min(p.start for p in plan.periods)
     params = queries.window_params(config, start, plan.report_day)
@@ -139,7 +140,39 @@ def collect_extras(runner, config: AppConfig, plan: ReportPlan) -> Extras:
     except Exception as exc:
         log.warning("Completeness check failed: %s", exc)
         extras.completeness = {"status": "Not checked", "detail": f"{type(exc).__name__}: {exc}"}
+    if config.gsu.enabled:
+        extras.gsu = collect_gsu(runner, config, plan, monitoring)
     return extras
+
+
+def collect_gsu(runner, config: AppConfig, plan: ReportPlan, monitoring=None) -> GsuInputs:
+    inputs = GsuInputs()
+    start = min(p.start for p in plan.periods)
+    params = queries.window_params(config, start, plan.report_day)
+    params.update(
+        {
+            "gsu_project": config.gsu.project,
+            "genai_services": config.genai_services,
+            "sku_like": f"%{config.gsu.billing_sku_match.lower()}%",
+        }
+    )
+    try:
+        inputs.hourly_billing = runner.query_df("hourly_model_usage", queries.hourly_model_usage(config), params)
+    except Exception as exc:
+        log.warning("Hourly model usage query failed: %s", exc)
+        inputs.billing_error = f"{type(exc).__name__}: {exc}"
+    try:
+        source = monitoring
+        if source is None:
+            from .monitoring import MonitoringSource
+
+            source = MonitoringSource(config)
+        window_start, window_end = hour_window(config.timezone, start, plan.report_day)
+        inputs.monitoring = source.fetch(window_start, window_end)
+    except Exception as exc:
+        log.warning("Cloud Monitoring query failed: %s", exc)
+        inputs.monitoring_error = f"{type(exc).__name__}: {exc}"
+    return inputs
 
 
 def upload_to_gcs(path: Path, uri: str, report_day: date) -> str:
@@ -201,6 +234,7 @@ def generate(
     output_dir: Path,
     history: HistoryData | None = None,
     extras: Extras | None = None,
+    monitoring=None,
 ) -> tuple[Report, Path, Path]:
     params = queries.window_params(config, plan.window_start, plan.window_end)
     log.info(
@@ -213,7 +247,7 @@ def generate(
     )
     raw = runner.query_df("extract_costs", queries.extract_costs(config), params)
     facts, normalizer = prepare_facts(raw, config)
-    extras = extras if extras is not None else collect_extras(runner, config, plan)
+    extras = extras if extras is not None else collect_extras(runner, config, plan, monitoring)
     extras.config_warnings = owner_mapping_warnings(config, output_dir)
     report = build_report(facts, plan, config, extras, history, normalizer.variant_merges)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -341,5 +375,11 @@ def execute_run(
             )
         except Exception as exc:
             log.warning("Recording run history failed: %s", exc)
+        gsu_result = report.extra.get("gsu")
+        if gsu_result is not None and gsu_result.available and len(gsu_result.hourly):
+            try:
+                store.record_gsu_hours(run_id, run_date, gsu_result.hourly)
+            except Exception as exc:
+                log.warning("Recording GSU history failed: %s", exc)
 
     return RunResult(report=report, workbook=workbook, email_preview=preview, email_sent=email_sent, workbook_uri=workbook_uri)

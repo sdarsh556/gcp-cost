@@ -171,7 +171,7 @@ def _cmd_sample(args, config) -> int:
 
     plan = plan_for(config, args.run_date, args.type)
     runner = SampleRunner(config, plan.window_start, plan.window_end)
-    report, workbook, preview = generate(config, runner, plan, resolve_output_dir(config, args.output_dir))
+    report, workbook, preview = generate(config, runner, plan, resolve_output_dir(config, args.output_dir), monitoring=runner.monitoring)
     log.info("Sample report: %s", report.subject)
     log.info("Workbook: %s", workbook)
     log.info("Email preview: %s", preview)

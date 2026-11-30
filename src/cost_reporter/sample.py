@@ -5,17 +5,23 @@ import json
 import random
 from datetime import date, datetime, timedelta, timezone
 
+import numpy as np
 import pandas as pd
 
 from .config import AppConfig
 
 MAIN = "il-gcp-prj-aiagentspace-ss"
 
-FLASH_IN = ("Vertex AI", "Gemini 3.5 Flash Regional Text Input - Predictions", "count", 0.000025)
-FLASH_OUT = ("Vertex AI", "Gemini 3.5 Flash Regional Text Output - Predictions", "count", 0.0002)
-FLASH_CACHED = ("Vertex AI", "Gemini 3.5 Flash Regional Cached Text Input - Predictions", "count", 0.0000025)
-PRO_IN = ("Vertex AI", "Gemini 3.5 Pro Text Input - Predictions", "count", 0.0001)
-PRO_OUT = ("Vertex AI", "Gemini 3.5 Pro Text Output - Predictions", "count", 0.0008)
+FLASH_IN = ("Vertex AI", "Gemini 3.5 Flash Regional Text Input - Predictions", "requests", 0.000025)
+FLASH_OUT = ("Vertex AI", "Gemini 3.5 Flash Regional Text Output - Predictions", "requests", 0.0002)
+FLASH_CACHED = ("Vertex AI", "Gemini 3.5 Flash Regional Text Input Caching", "requests", 0.0000025)
+PRO_IN = ("Vertex AI", "Gemini 3.5 Pro Text Input - Predictions", "requests", 0.0001)
+PRO_OUT = ("Vertex AI", "Gemini 3.5 Pro Text Output - Predictions", "requests", 0.0008)
+GSU_SKU = "Gemini 3.5 Flash Provisioned Throughput GSU 3 Month Commitment"
+PAYG_INPUT_PRICE = 0.000157
+PAYG_OUTPUT_PRICE = 0.000943
+SAMPLE_GSUS = 6
+SAMPLE_TPS_PER_GSU = 675.0
 
 SACHIN = {"portfolio": "sachin_thakkar", "app_owner": "amit_shah", "team": "genai_platform", "env": "prod", "app_name": "claims_assist"}
 SACHIN_UAT = {"portfolio": "Sachin Thakkar", "application_owner": "amit_shah", "team": "genai_platform", "environment": "uat", "application_name": "claims_assist"}
@@ -66,7 +72,8 @@ FIXED_STREAMS = [
     (MAIN, SACHIN_INFRA, "Networking", "Network Inter Zone Data Transfer Out", "bytes", 300.0),
     (MAIN, RATAN_INFRA, "Artifact Registry", "Artifact Registry Storage", "byte-seconds", 360.0),
     (MAIN, RATAN_INFRA, "Cloud Run", "CPU Allocation Time (tier 2)", "seconds", 330.0),
-    (MAIN, {}, "Vertex AI", "Gemini 3.5 Flash Provisioned Throughput GSU 1 Month Commitment", "unit-hours", 26000.0),
+    (MAIN, {}, "Vertex AI", GSU_SKU, "seconds", 52000.0),
+    (MAIN, {}, "Vertex AI", "Gemini 3.5 Flash Text Input Caching Storage", "seconds", 450.0),
     (MAIN, {}, "Vertex AI Search", "Gemini Enterprise Standard Edition Subscription", "count", 23600.0),
     (MAIN, {}, "Vertex AI", "Vector Search Index Serving n2-standard-16 in asia-south1", "seconds", 5900.0),
     (MAIN, {}, "BigQuery", "Analysis (asia-south1)", "bytes", 40.0),
@@ -122,6 +129,7 @@ def generate_sample_raw(start: date, end: date, seed: int = 7) -> pd.DataFrame:
                     "cost_type": cost_type,
                     "labels_json": _labels(labels),
                     "usage_unit": unit,
+                    "pricing_unit": "count" if unit == "requests" else ("hour" if "Storage" in sku and unit == "seconds" else ""),
                     "usage_amount": usage,
                     "cost": cost,
                     "cost_eff_default": cost * eff_factor,
@@ -151,7 +159,8 @@ def generate_sample_raw(start: date, end: date, seed: int = 7) -> pd.DataFrame:
             credits = -0.012 * cost if service == "Cloud Firestore" else 0.0
             list_factor = 1.22 if service == "Vertex AI Search" else 1.0
             eff_factor = 1.18 if sku.startswith("N2 Instance Core") else 1.0
-            add(project, labels, service, sku, unit, cost * 10.0, cost, credits=credits, eff_factor=eff_factor, list_factor=list_factor)
+            usage = SAMPLE_GSUS * 86400.0 if sku == GSU_SKU else cost * 10.0
+            add(project, labels, service, sku, unit, usage, cost, credits=credits, eff_factor=eff_factor, list_factor=list_factor)
 
         add("", {}, "Invoice", "Tax", "", 0.0, 9500.0, cost_type="tax")
         if day.day == 15:
@@ -160,11 +169,113 @@ def generate_sample_raw(start: date, end: date, seed: int = 7) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+SPILLOVER_TEAMS = [(SACHIN, 0.6), (YATISH, 0.4)]
+SHARED_TEAMS = [(RATAN_TITLE, 0.7), (NO_PORTFOLIO, 0.3)]
+OUTSIDE_TEAM = SIVA
+
+
+def _eligible_demand(local_hour: int) -> float:
+    if 9 <= local_hour <= 21:
+        return 330_000.0
+    if 7 <= local_hour < 9 or local_hour >= 22:
+        return 150_000.0
+    return 30_000.0
+
+
+def _shared_demand(local_hour: int) -> float:
+    return 60_000.0 if 9 <= local_hour <= 21 else 15_000.0
+
+
+class SampleMonitoringSource:
+    def __init__(self, config: AppConfig):
+        self.config = config
+
+    def minutes(self, start: datetime, end: datetime) -> pd.DataFrame:
+        index = pd.date_range(pd.Timestamp(start), pd.Timestamp(end), freq="min", inclusive="left")
+        local = index.tz_convert(self.config.timezone)
+        position = (index.asi8 // 60_000_000_000) % 1000
+        wobble = 1.0 + 0.1 * np.sin(position / 37.0)
+        demand = np.array([_eligible_demand(h) for h in local.hour]) * wobble
+        shared = np.array([_shared_demand(h) for h in local.hour]) * wobble
+        capacity = SAMPLE_GSUS * SAMPLE_TPS_PER_GSU * 60.0
+        dedicated = np.minimum(demand, capacity)
+        return pd.DataFrame({"minute": index, "dedicated": dedicated, "spillover": demand - dedicated, "shared": shared})
+
+    def fetch(self, start: datetime, end: datetime):
+        from .gsu import GsuMonitoring
+
+        minutes = self.minutes(start, end)
+        hours = pd.date_range(pd.Timestamp(start), pd.Timestamp(end), freq="h", inclusive="left")
+        limits = pd.DataFrame({"hour": hours, "token_limit": SAMPLE_GSUS * SAMPLE_TPS_PER_GSU, "gsu_limit": float(SAMPLE_GSUS)})
+        hourly = minutes.assign(hour=minutes["minute"].dt.floor("h")).groupby("hour")[["dedicated", "spillover", "shared"]].sum()
+        records = []
+        for hour, row in hourly.iterrows():
+            for request_type in ("dedicated", "spillover", "shared"):
+                records.append({"hour": hour, "request_type": request_type, "type": "input", "tokens": row[request_type] * 0.4})
+                records.append({"hour": hour, "request_type": request_type, "type": "output", "tokens": row[request_type] * 0.1})
+        return GsuMonitoring(minutes=minutes, limits=limits, tokens=pd.DataFrame(records))
+
+
 class SampleRunner:
     def __init__(self, config: AppConfig, start: date, end: date, seed: int = 7):
         self.config = config
         self.raw = generate_sample_raw(start, end, seed)
         self.client = None
+        self.monitoring = SampleMonitoringSource(config)
+
+    def _hourly_model_usage(self, params: dict) -> pd.DataFrame:
+        from .gsu import hour_window
+
+        start, end = hour_window(self.config.timezone, params["start_date"], params["end_date"])
+        minutes = self.monitoring.minutes(start, end)
+        hourly = minutes.assign(hour=minutes["minute"].dt.floor("h")).groupby("hour")[["spillover", "shared"]].sum()
+        rows = []
+
+        def add(hour, labels, units, region="asia-south1"):
+            if units <= 0:
+                return
+            for sku, tokens, price in ((FLASH_IN[1], units * 0.4, PAYG_INPUT_PRICE), (FLASH_OUT[1], units * 0.1, PAYG_OUTPUT_PRICE)):
+                cost = tokens * price
+                rows.append(
+                    {
+                        "usage_hour": hour,
+                        "region": region,
+                        "sku_id": _sku_id(sku),
+                        "sku": sku,
+                        "usage_unit": "requests",
+                        "pricing_unit": "count",
+                        "labels_json": _labels(labels),
+                        "usage_amount": tokens,
+                        "cost": cost,
+                        "cost_eff_default": cost,
+                        "cost_at_list": cost,
+                    }
+                )
+
+        for hour, row in hourly.iterrows():
+            for labels, share in SPILLOVER_TEAMS:
+                add(hour, labels, row["spillover"] * share)
+            for labels, share in SHARED_TEAMS:
+                add(hour, labels, row["shared"] * share)
+            local_hour = hour.tz_convert(self.config.timezone).hour
+            if 9 <= local_hour <= 21:
+                add(hour, OUTSIDE_TEAM, 400_000.0, region="asia-southeast1")
+            rows.append(
+                {
+                    "usage_hour": hour,
+                    "region": "asia-south1",
+                    "sku_id": _sku_id("Gemini 3.5 Flash Lite Regional Text Input - Predictions"),
+                    "sku": "Gemini 3.5 Flash Lite Regional Text Input - Predictions",
+                    "usage_unit": "requests",
+                    "pricing_unit": "count",
+                    "labels_json": _labels(SACHIN),
+                    "usage_amount": 1000.0,
+                    "cost": 0.01,
+                    "cost_eff_default": 0.01,
+                    "cost_at_list": 0.01,
+                }
+            )
+        return pd.DataFrame(rows)
 
     def _window(self, params: dict) -> pd.DataFrame:
         start = pd.Timestamp(params["start_date"])
@@ -190,6 +301,8 @@ class SampleRunner:
             for column in ("cost", "cost_eff_default", "cost_at_list", "credits"):
                 grouped[column] = grouped[column] * 0.997
             return grouped
+        if name == "hourly_model_usage":
+            return self._hourly_model_usage(params)
         if name == "completeness":
             day = params["start_date"]
             stamp = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(hours=30)

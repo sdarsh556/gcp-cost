@@ -103,6 +103,106 @@ def _new_labels_html(report) -> str:
     return "".join(parts)
 
 
+def _simple_table(headers: list[str], rows: list[list[str]], numeric: set[int]) -> str:
+    parts = [f'<table style="border-collapse: collapse; {FONT}"><tr>']
+    parts.append("".join(f'<th style="{HEADER}">{h}</th>' for h in headers))
+    parts.append("</tr>")
+    for row in rows:
+        style_total = TOTAL if row and str(row[0]) == "Total" else ""
+        parts.append("<tr>")
+        for index, value in enumerate(row):
+            style = NUMBER if index in numeric else CELL
+            parts.append(f'<td style="{style} {style_total}">{_e(value)}</td>')
+        parts.append("</tr>")
+    parts.append("</table>")
+    return "".join(parts)
+
+
+def _pct(value) -> str:
+    return "" if value is None or pd.isna(value) else f"{value:+.1%}"
+
+
+def _tokens_html(report) -> str:
+    table = report.extra.get("tokens_email")
+    if table is None or len(table) == 0:
+        return ""
+    headers = []
+    for column in table.columns:
+        headers.append("Cost per 1M tokens (&#8377;)" if column == "Cost per 1M tokens" else _e(column))
+    rows = []
+    for record in table.to_dict("records"):
+        row = []
+        for column in table.columns:
+            value = record[column]
+            if column == "Owner":
+                row.append(str(value))
+            elif column.startswith("Tokens (M)"):
+                row.append(f"{value:,.2f}")
+            elif column.startswith("Change"):
+                row.append(_pct(value))
+            else:
+                row.append("" if value is None or pd.isna(value) else format_inr(value, 2))
+        rows.append(row)
+    totals = ["Total"]
+    for column in table.columns[1:]:
+        if column.startswith("Tokens (M)"):
+            totals.append(f"{table[column].sum():,.2f}")
+        else:
+            totals.append("")
+    rows.append(totals)
+    numeric = set(range(1, len(table.columns)))
+    return (
+        f'<p style="{FONT} font-weight: bold;">Billed tokens by owner</p>'
+        f'<p style="{FONT}">Pay-as-you-go tokens from billing, in millions. Tokens served by the GSUs are not billed per token and are shown in the GSU section.</p>'
+        + _simple_table(headers, rows, numeric)
+    )
+
+
+def _gsu_html(report) -> str:
+    result = report.extra.get("gsu")
+    if result is None:
+        return ""
+    if not result.available:
+        return f'<p style="{FONT} font-weight: bold;">GSU economics</p><p style="{FONT}">{_e(result.flags[0] if result.flags else "Not available.")}</p>'
+    main = report.plan.main_period.label
+    parts = [f'<p style="{FONT} font-weight: bold;">GSU economics, {_e(main)}</p>']
+    parts.append(_simple_table(["Item", "Value"], [[k, v] for k, v in result.summary], {1}))
+    if len(result.actuals) > 1:
+        rows = []
+        for record in result.actuals.to_dict("records"):
+            saving = record.get("GSU saving (negative = overspend)")
+            util = record.get("Utilisation")
+            rows.append(
+                [
+                    record["Period"],
+                    "" if util is None or pd.isna(util) else f"{util:.1%}",
+                    format_inr(record["GSU cost"]),
+                    "" if saving is None or pd.isna(saving) else format_inr(saving),
+                    "" if record.get("Shared cost (estimate)") is None else format_inr(record["Shared cost (estimate)"]),
+                ]
+            )
+        parts.append("<p></p>")
+        parts.append(_simple_table(["Period", "Utilisation", "GSU cost (&#8377;)", "GSU saving (&#8377;, negative = overspend)", "Shared cost (&#8377;)"], rows, {1, 2, 3, 4}))
+    teams = result.teams
+    if teams is not None and len(teams):
+        shared = teams[teams["Estimated shared tokens"] > 0].head(10)
+        if len(shared):
+            rows = [
+                [
+                    r["Portfolio"],
+                    r["Team"],
+                    r["Classification"],
+                    f"{r['Estimated shared tokens'] / 1e6:,.2f}",
+                    format_inr(r["Estimated shared cost"]),
+                    "" if r["Estimated shared share"] is None or pd.isna(r["Estimated shared share"]) else f"{r['Estimated shared share']:.0%}",
+                ]
+                for r in shared.to_dict("records")
+            ]
+            parts.append(f'<p style="{FONT}">Teams sending shared traffic that bypasses the GSUs (top 10 by estimated shared cost; full list on the GSU Economics sheet):</p>')
+            parts.append(_simple_table(["Portfolio", "Team", "Classification", "Shared tokens (M)", "Shared cost (&#8377;)", "Shared share"], rows, {3, 4, 5}))
+    return "".join(parts)
+
+
 def _intro(report) -> str:
     plan = report.plan
     if plan.report_type == "monthly":
@@ -128,6 +228,8 @@ def render_email(report, attachment: tuple[bool, str] | None = None) -> tuple[st
         f"<p></p>"
         f"{_management_table(report)}"
         f"{footnote}"
+        f"{_tokens_html(report)}"
+        f"{_gsu_html(report)}"
         f"{_new_labels_html(report)}"
         f'<p style="{FONT} font-weight: bold;">Points to review</p>'
         f'<ul style="{FONT}">{flag_html}</ul>'
@@ -144,6 +246,11 @@ def render_email(report, attachment: tuple[bool, str] | None = None) -> tuple[st
     for row in report.management:
         values = " | ".join(format_inr(row.values.get(label, 0.0)) for label in labels)
         lines.append(f"{row.group} | {row.line} | {values}")
+    result = report.extra.get("gsu")
+    if result is not None and result.available:
+        lines.append("")
+        lines.append(f"GSU economics, {report.plan.main_period.label}:")
+        lines.extend(f"- {key}: {value}" for key, value in result.summary)
     checks = report.extra.get("new_labels") or []
     if checks:
         lines.append("")

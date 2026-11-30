@@ -4,7 +4,7 @@ import re
 from functools import lru_cache
 
 _GEMINI = re.compile(
-    r"\b(Gemini\s+\d+(?:\.\d+)?\s+(?:Flash[\s-]*Lite|Flash|Pro|Ultra|Nano)(?:\s+(?:Image|Live|TTS|Native Audio))?)",
+    r"\b(Gemini\s+\d+(?:\.\d+)?\s+(?:Flash[\s-]*Lite|Flash|Pro|Ultra|Nano)(?:\s+(?:Live|TTS|Native Audio))?)",
     re.IGNORECASE,
 )
 _OTHER = re.compile(
@@ -12,9 +12,21 @@ _OTHER = re.compile(
     re.IGNORECASE,
 )
 
+CATEGORIES = ("input", "cached_input", "output", "thinking")
+CATEGORY_LABELS = {
+    "input": "Input tokens",
+    "cached_input": "Cached input tokens",
+    "output": "Output tokens",
+    "thinking": "Thinking tokens",
+}
+
 
 def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("-", " ")).strip().title().replace("Tts", "TTS")
+
+
+def is_cache_storage(sku: str) -> bool:
+    return bool(sku) and "storage" in sku.lower()
 
 
 @lru_cache(maxsize=4096)
@@ -29,7 +41,7 @@ def parse_model(sku: str) -> str | None:
 
 @lru_cache(maxsize=4096)
 def classify_token_type(sku: str) -> str | None:
-    if not sku:
+    if not sku or is_cache_storage(sku):
         return None
     text = sku.lower()
     if "input" in text:
@@ -44,7 +56,7 @@ def classify_token_type(sku: str) -> str | None:
             modality = label
             break
     parts = []
-    if "cache" in text:
+    if "cache" in text or "caching" in text:
         parts.append("Cached")
     if "thinking" in text or "reasoning" in text:
         parts.append("Thinking")
@@ -52,3 +64,37 @@ def classify_token_type(sku: str) -> str | None:
         parts.append(modality)
     parts.append(direction)
     return " ".join(parts)
+
+
+def token_category(token_type: str | None) -> str:
+    if not token_type:
+        return ""
+    if token_type.startswith("Cached"):
+        return "cached_input"
+    if "Thinking" in token_type:
+        return "thinking"
+    if token_type.endswith("Output"):
+        return "output"
+    if token_type.endswith("Input"):
+        return "input"
+    return ""
+
+
+@lru_cache(maxsize=4096)
+def parse_tier(sku: str) -> str:
+    text = (sku or "").lower()
+    if "batch" in text:
+        tier = "Batch"
+    elif "priority" in text:
+        tier = "Priority"
+    elif "flex" in text:
+        tier = "Flex"
+    elif "global" in text:
+        tier = "Global"
+    elif "regional" in text:
+        tier = "Regional"
+    else:
+        tier = "Standard"
+    if "long context" in text or ">200k" in text or "> 200k" in text or "long input" in text:
+        tier += " (long context)"
+    return tier

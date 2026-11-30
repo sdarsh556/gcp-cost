@@ -18,9 +18,9 @@ from .attribute import (
     UNMAPPED_NAME,
     decide,
 )
-from . import new_labels
+from . import gsu, new_labels, tokens
 from .config import AppConfig
-from .genai import classify_token_type, parse_model
+from .genai import classify_token_type, is_cache_storage, parse_model, token_category
 from .history import HistoryData
 from .model import Block, Sheet
 from .normalize import INDEPENDENT, suggest_key_alias, suggest_portfolio_aliases
@@ -50,6 +50,7 @@ class Extras:
     pacific_error: str | None = None
     completeness: dict | None = None
     config_warnings: list[str] = field(default_factory=list)
+    gsu: "gsu.GsuInputs | None" = None
 
 
 @dataclass
@@ -136,9 +137,19 @@ def enrich(facts: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
     token_map = {s: (classify_token_type(s) or "") for s in skus}
     df["model"] = df["sku"].map(model_map)
     df["token_type"] = df["sku"].map(token_map)
+    df["token_category"] = df["token_type"].map(token_category)
+    if "pricing_unit" not in df.columns:
+        df["pricing_unit"] = ""
     is_genai = df["service"].str.lower().isin(config.genai_services)
-    is_token = is_genai & (df["token_type"] != "") & df["usage_unit"].str.lower().isin(config.token_units)
+    storage = df["sku"].map(is_cache_storage).astype(bool)
+    units = set(config.token_units)
+    unit_ok = df["usage_unit"].str.lower().isin(units) | df["pricing_unit"].fillna("").str.lower().isin(units)
+    looks_like_tokens = is_genai & (df["token_type"] != "") & ~storage
+    is_token = looks_like_tokens & unit_ok
     df["is_genai"] = is_genai
+    df["is_token"] = is_token
+    df["is_cache_storage"] = is_genai & storage
+    df["token_unrecognised"] = looks_like_tokens & ~unit_ok & ~df["usage_unit"].str.lower().isin(["seconds", "byte-seconds"])
     df["tokens"] = df["usage_amount"].where(is_token, 0.0)
     return df
 
@@ -1119,10 +1130,15 @@ def build_report(
     quality_sheet, quality_flags = _label_quality(main, included, plan, config, normalizer_merges or {}, multi_teams)
 
     label_checks = new_labels.compute(included, plan, config)
+    token_sheet, token_email, token_flags = tokens.build_sheet(included, plan, config)
+    gsu_result = gsu.analyse(extras.gsu, included, plan, config) if config.gsu.enabled else None
 
     flags: list[str] = list(extras.config_warnings)
     if provisional:
         flags.append(f"Figures are provisional: {completeness.get('detail', 'the report day looks incomplete')}.")
+    if gsu_result is not None:
+        flags.extend(gsu_result.flags)
+    flags.extend(token_flags)
     flags.extend(new_labels.flags(label_checks))
     flags.extend(quality_flags)
     main_total = _sum(main, plan.main_period)
@@ -1142,6 +1158,8 @@ def build_report(
         _projects(included, plan, config),
         _label_detail(included, plan, config),
         _genai(included, plan, config),
+        token_sheet,
+        *([gsu_result.sheet] if gsu_result is not None else []),
         _independent(main, plan),
         _daily_trend(included, plan),
         _movers(included, plan, config),
@@ -1169,5 +1187,5 @@ def build_report(
         grand_totals=grand_totals,
         subject=subject,
         file_stem=stem,
-        extra={"new_labels": label_checks},
+        extra={"new_labels": label_checks, "tokens_email": token_email, "gsu": gsu_result},
     )

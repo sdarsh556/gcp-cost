@@ -36,6 +36,18 @@ DAILY_TOTALS_SCHEMA = [
 ]
 
 
+GSU_HOURS_SCHEMA = [
+    ("run_id", "STRING"),
+    ("run_date", "DATE"),
+    ("hour", "TIMESTAMP"),
+    ("gsu_limit", "FLOAT64"),
+    ("capacity_units", "FLOAT64"),
+    ("dedicated_units", "FLOAT64"),
+    ("spillover_units", "FLOAT64"),
+    ("shared_units", "FLOAT64"),
+]
+
+
 @dataclass
 class HistoryData:
     previous_run_date: date | None = None
@@ -67,11 +79,41 @@ class HistoryStore:
         dataset = bq.Dataset(self.dataset)
         dataset.location = self.location
         self.client.create_dataset(dataset, exists_ok=True)
-        for table_id, schema in ((self.run_log, RUN_LOG_SCHEMA), (self.daily_totals, DAILY_TOTALS_SCHEMA)):
+        for table_id, schema in (
+            (self.run_log, RUN_LOG_SCHEMA),
+            (self.daily_totals, DAILY_TOTALS_SCHEMA),
+            (self.gsu_hours, GSU_HOURS_SCHEMA),
+        ):
             table = bq.Table(table_id, schema=[bq.SchemaField(name, kind) for name, kind in schema])
-            if table_id == self.daily_totals:
+            if table_id != self.run_log:
                 table.time_partitioning = bq.TimePartitioning(field="run_date")
             self.client.create_table(table, exists_ok=True)
+
+    @property
+    def gsu_hours(self) -> str:
+        return f"{self.dataset}.gsu_hours"
+
+    def record_gsu_hours(self, run_id: str, run_date: date, hourly: pd.DataFrame) -> None:
+        bq = self._bigquery
+        rows = [
+            {
+                "run_id": run_id,
+                "run_date": run_date.isoformat(),
+                "hour": pd.Timestamp(record["hour"]).isoformat(),
+                "gsu_limit": float(record["gsu_limit"]),
+                "capacity_units": float(record["capacity"]),
+                "dedicated_units": float(record["dedicated"]),
+                "spillover_units": float(record["spillover"]),
+                "shared_units": float(record["shared"]),
+            }
+            for record in hourly.to_dict("records")
+        ]
+        job_config = bq.LoadJobConfig(
+            schema=[bq.SchemaField(name, kind) for name, kind in GSU_HOURS_SCHEMA],
+            write_disposition=bq.WriteDisposition.WRITE_APPEND,
+        )
+        self.client.load_table_from_json(rows, self.gsu_hours, job_config=job_config).result()
+        log.info("GSU hours for run %s recorded (%d rows)", run_id, len(rows))
 
     def already_sent(self, run_date: date, report_type: str) -> bool:
         sql = f"""

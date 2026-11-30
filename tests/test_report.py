@@ -20,6 +20,8 @@ EXPECTED_SHEETS = [
     "Projects",
     "BIU Labels",
     "GenAI Usage",
+    "Token Analysis",
+    "GSU Economics",
     "Independent Labels",
     "Daily Trend",
     "Movers and Anomalies",
@@ -34,7 +36,7 @@ EXPECTED_SHEETS = [
 def build(config, run_date, tmp_path, report_type=None):
     plan = plan_for(config, run_date, report_type)
     runner = SampleRunner(config, plan.window_start, plan.window_end)
-    return generate(config, runner, plan, tmp_path)
+    return generate(config, runner, plan, tmp_path, monitoring=runner.monitoring)
 
 
 @pytest.mark.parametrize("run_date", [date(2026, 11, 22), date(2026, 11, 23), date(2026, 12, 2), date(2026, 12, 3)])
@@ -101,6 +103,9 @@ def test_email_render_and_message(config, tmp_path):
     assert subject == "GCP Cost Report | 21 Nov 2026 | Week 15-21 Nov 2026 | MTD 01-21 Nov 2026"
     assert "Grand Total" in html_body and "Grand Total" in text_body
     assert "New labels" in html_body and "Week check" in html_body and "Day check" in html_body
+    assert "Billed tokens by owner" in html_body and "GSU economics" in html_body
+    assert "Shared only: bypasses the GSUs" in html_body
+    assert "GSU economics" in text_body
     assert all(ord(ch) < 0x2000 for ch in html_body + text_body)
     email = EmailConfig(smtp_host="smtp.example.internal", sender="reports@example.com", username="reports@example.com", to=["a@example.com"])
     message = build_message(email, subject, html_body, text_body, ["a@example.com"], ["b@example.com"], [workbook])

@@ -29,6 +29,27 @@ The engine assigns every billing row to exactly one line. The first matching rul
 
 The run fails if the attributed total does not equal the regular usage total.
 
+## Tokens and GSU economics
+
+**Billed tokens** come from the billing export. Gemini token SKUs bill in unit `requests` with pricing unit `count`; the usage amount is the token count. "Caching Storage" SKUs are a storage charge and are reported separately. Tokens served by the GSUs never appear in billing.
+
+**GSU economics** combines billing with Cloud Monitoring (`consumed_token_throughput`, `dedicated_token_limit`, `dedicated_gsu_limit`, `token_count`) for the model, region and project in the `gsu` section of `report.yaml`:
+
+- **Units:** Monitoring measures GSU usage in burndown-adjusted units (6 GSUs = 4,050 units per second). Billed tokens are converted with `gsu.token_weights` (input 1, cached input 0.1, output 6) and a calibration factor, shown on the sheet.
+- **Pay-as-you-go price per unit:** billed pay-as-you-go cost for the model divided by Monitoring's spillover plus shared units.
+- **GSU saving:** GSU-served units at that price, minus the GSU cost. Negative means the GSUs cost more than pay-as-you-go would have.
+- **Scenarios:** every minute of the period is replayed with 0 to 10 GSUs. Shared traffic stays pay-as-you-go, with a variant where it uses the GSUs.
+
+**Shared traffic** (requests that never use the GSUs) is attributed to portfolio and team from the hourly billing labels:
+
+- **Confirmed shared:** any pay-as-you-go traffic in an hour without spillover, or above that hour's total spillover, must be shared.
+- **Estimated shared:** each team's share of shared traffic in idle-capacity hours, applied to busy hours.
+- **Outside the GSU region:** traffic in another region (for example asia-southeast1) is listed separately, because the GSUs cannot serve it.
+
+Exact per-request attribution of GSU tokens to portfolios needs Vertex AI request-response logging, which is not enabled.
+
+The job's service account needs `roles/monitoring.viewer` on the GSU project. `deploy.ps1` grants it. If Monitoring is unavailable, the report still builds and the GSU sheet explains why.
+
 ## Configuration files (`config/`)
 
 | File | Purpose |
@@ -208,6 +229,8 @@ To re-run a past day without touching history:
 | Projects | Every project with its handling, owner and service-wise cost |
 | BIU Labels | Label-wise distribution for the BIU projects only |
 | GenAI Usage | Tokens and cost by owner, model and token type, plus main project by portfolio, team and env |
+| Token Analysis | Billed (pay-as-you-go) tokens: main project by owner, all projects by owner, period comparisons, portfolio/team/env/application drill-down, daily trend, model and tier mix, unit economics, movers, spikes, caching storage cost |
+| GSU Economics | GSU utilisation, cost against pay-as-you-go, break-even, scenarios for 0 to 10 GSUs, value of each GSU, hour-of-day profile, daily economics, shared traffic by portfolio and team, traffic outside the GSU region, calibration |
 | Independent Labels | Labels outside the portfolio hierarchy, such as data_type |
 | Daily Trend | Daily cost by owner and by service, with a chart |
 | Movers and Anomalies | Largest changes, spikes against the 7-day average, first-seen items |

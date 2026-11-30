@@ -54,7 +54,7 @@ function Test-Cli {
 Invoke-Cli "Enable required APIs" "gcloud" @(
     "services", "enable",
     "run.googleapis.com", "cloudscheduler.googleapis.com", "cloudbuild.googleapis.com",
-    "artifactregistry.googleapis.com", "bigquery.googleapis.com", "iam.googleapis.com",
+    "artifactregistry.googleapis.com", "bigquery.googleapis.com", "iam.googleapis.com", "monitoring.googleapis.com",
     "--project", $ProjectId
 ) | Out-Null
 
@@ -72,7 +72,7 @@ foreach ($account in @(@($ServiceAccountName, "GCP cost reporter job"), @($Sched
 }
 
 if (-not $SkipIam) {
-    foreach ($role in @("roles/bigquery.user", "roles/logging.logWriter")) {
+    foreach ($role in @("roles/bigquery.user", "roles/logging.logWriter", "roles/monitoring.viewer")) {
         Invoke-Cli "Grant $role on $ProjectId to the job account" "gcloud" @(
             "projects", "add-iam-policy-binding", $ProjectId,
             "--member", "serviceAccount:$runtimeSa", "--role", $role, "--condition", "None", "--quiet"
