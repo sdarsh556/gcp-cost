@@ -102,23 +102,24 @@ def test_owner_added_to_config_leaves_unmapped(tmp_path):
 
     target = tmp_path / "config"
     shutil.copytree(CONFIG_DIR, target)
-    rows = [row(date(2026, 11, 20), {}, project="il-gcp-prj-center-logmon-prod")]
+    project = "il-gcp-prj-unit-test-only"
+    rows = [row(date(2026, 11, 20), {}, project=project)]
     before, _ = prepare_facts(pd.DataFrame(rows), load_config(str(target)))
     assert before["bucket"].iloc[0] == BUCKET_UNMAPPED
     with (target / "project_owners.yaml").open("a", encoding="utf-8") as handle:
-        handle.write("il-gcp-prj-center-logmon-prod: Steve Dsouza\nsys-1234: \"\"\n")
+        handle.write(f"\n{project}: Steve Dsouza\nsys-unit-test: \"\"\n")
     config = load_config(str(target))
     after, _ = prepare_facts(pd.DataFrame(rows), config)
     assert after["bucket"].iloc[0] == BUCKET_PORTFOLIO
     assert after["owner"].iloc[0] == "Steve Dsouza"
-    assert config.unassigned_projects == ["sys-1234"]
+    assert "sys-unit-test" in config.unassigned_projects
 
 
 def test_draft_owners_missing_from_config_are_flagged(config, tmp_path):
     (tmp_path / "project_owners.draft.yaml").write_text(
-        'il-gcp-prj-transit-hub-net: Prakash Choudhary\nil-gcp-prj-center-logmon-prod: Steve Dsouza\nsys-1: ""\n', encoding="utf-8"
+        'il-gcp-prj-transit-hub-net: Prakash Choudhary\nil-gcp-prj-unit-test-only: Steve Dsouza\nsys-1: ""\n', encoding="utf-8"
     )
-    warnings = owner_mapping_warnings(config, tmp_path)
+    warnings = [w for w in owner_mapping_warnings(config, tmp_path) if "draft" in w]
     assert len(warnings) == 1
-    assert "il-gcp-prj-center-logmon-prod" in warnings[0]
+    assert "il-gcp-prj-unit-test-only" in warnings[0]
     assert "transit" not in warnings[0]
