@@ -84,9 +84,13 @@ def test_email_workbook_excludes_data_and_respects_limit(config, tmp_path):
     assert "Data" in load_workbook(full, read_only=True).sheetnames
     assert "Data" not in load_workbook(email_workbook, read_only=True).sheetnames
     assert email_workbook.stat().st_size < full.stat().st_size
-    assert attachment_status(config, email_workbook)[0] is True
-    tiny = dataclasses.replace(config, email=dataclasses.replace(config.email, max_attachment_mb=0.001))
+    attaching = dataclasses.replace(config, email=dataclasses.replace(config.email, attach_workbook=True, max_attachment_mb=5.0))
+    assert attachment_status(attaching, email_workbook)[0] is True
+    tiny = dataclasses.replace(config, email=dataclasses.replace(config.email, attach_workbook=True, max_attachment_mb=0.001))
     attach, note = attachment_status(tiny, email_workbook)
+    assert attach is False and "not attached" in note
+    switched_off = dataclasses.replace(config, email=dataclasses.replace(config.email, attach_workbook=False))
+    attach, note = attachment_status(switched_off, email_workbook)
     assert attach is False and "not attached" in note
 
 
