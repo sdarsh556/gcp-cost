@@ -44,6 +44,15 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--force-email", action="store_true", help="Send even if this report was already emailed")
     run.add_argument("--day-boundary-tz", help="Override the day boundary timezone, for example UTC, for validation runs")
     run.add_argument("--output-dir", help="Folder for the workbook (default: OUTPUT_DIR or output.local_dir)")
+    run.add_argument(
+        "--email",
+        choices=["both", "main", "summary"],
+        default="both",
+        help="Which emails to send on weekly and monthly runs: the main report, the summary, or both (default)",
+    )
+    archive = run.add_mutually_exclusive_group()
+    archive.add_argument("--archive", dest="archive", action="store_true", default=None, help="Save the run's files to the bucket even when no email is sent")
+    archive.add_argument("--no-archive", dest="archive", action="store_false", help="Do not save the run's files to the bucket")
 
     discover = sub.add_parser("discover", parents=[common], help="Write a discovery workbook for a period")
     discover.add_argument("--month", type=_month, help="Month to analyse, YYYY-MM")
@@ -91,6 +100,8 @@ def _cmd_run(args, config) -> int:
             use_history=not args.no_history,
             force_email=args.force_email,
             output_dir=args.output_dir,
+            email_kinds=args.email,
+            archive=args.archive,
         )
     except Exception as exc:
         log.error("Run for %s failed: %s", run_date, exc)
@@ -105,6 +116,11 @@ def _cmd_run(args, config) -> int:
     log.info("Workbook: %s", result.workbook)
     log.info("Email preview: %s", result.email_preview)
     log.info("Email sent: %s", "yes" if result.email_sent else "no")
+    if result.summary_preview is not None:
+        log.info("Summary email preview: %s", result.summary_preview)
+        log.info("Summary email sent: %s", "yes" if result.summary_sent else "no")
+    if result.workbook_uri:
+        log.info("Archived to: %s", result.workbook_uri)
     return 0
 
 
@@ -175,6 +191,9 @@ def _cmd_sample(args, config) -> int:
     log.info("Sample report: %s", report.subject)
     log.info("Workbook: %s", workbook)
     log.info("Email preview: %s", preview)
+    summary = report.extra.get("previews", {}).get("summary")
+    if summary is not None:
+        log.info("Summary email preview: %s", summary)
     return 0
 
 

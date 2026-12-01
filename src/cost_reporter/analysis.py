@@ -18,7 +18,7 @@ from .attribute import (
     UNMAPPED_NAME,
     decide,
 )
-from . import gsu, new_labels, tokens
+from . import anomalies, changes, gsu, new_labels, tokens
 from .config import AppConfig
 from .genai import classify_token_type, is_cache_storage, parse_model, token_category
 from .history import HistoryData
@@ -156,6 +156,9 @@ def enrich(facts: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
 
 def build_management(included: pd.DataFrame, plan: ReportPlan, config: AppConfig) -> list[MVRow]:
     periods = list(plan.periods)
+    previous = changes.change_pair(plan)[1]
+    if all(p.label != previous.label for p in periods):
+        periods.append(previous)
     main = plan.main_period.label
 
     def values(frame: pd.DataFrame) -> dict[str, float]:
@@ -207,14 +210,8 @@ def build_management(included: pd.DataFrame, plan: ReportPlan, config: AppConfig
     return rows
 
 
-def management_frame(rows: list[MVRow], plan: ReportPlan) -> pd.DataFrame:
-    labels = [p.label for p in plan.periods]
-    records = []
-    for row in rows:
-        record = {"Portfolio": row.group, "Service / Line Item": row.line}
-        record.update({label: row.values.get(label, 0.0) for label in labels})
-        records.append(record)
-    return pd.DataFrame(records, columns=["Portfolio", "Service / Line Item"] + labels)
+def management_frame(rows: list[MVRow], plan: ReportPlan, summary: bool = False) -> pd.DataFrame:
+    return changes.management_frame(rows, plan, summary)
 
 
 def _headline(included: pd.DataFrame, plan: ReportPlan) -> pd.DataFrame:
@@ -642,9 +639,41 @@ def _daily_trend(included: pd.DataFrame, plan: ReportPlan) -> Sheet:
     return Sheet("Daily Trend", blocks)
 
 
-def _movers(included: pd.DataFrame, plan: ReportPlan, config: AppConfig) -> Sheet:
+def _movers(
+    included: pd.DataFrame,
+    plan: ReportPlan,
+    config: AppConfig,
+    biggest: changes.BiggestChanges | None = None,
+    anomaly_frame: pd.DataFrame | None = None,
+) -> Sheet:
     top_n = config.thresholds.top_n
     blocks = []
+    if biggest is not None:
+        comparison = f"{biggest.current.label} vs {biggest.previous.label}"
+        money = [biggest.previous.label, biggest.current.label, "Change"]
+        note = (
+            f"Owner and service lines where the current or previous cost is at least {format_inr(biggest.minimum)}."
+            if biggest.minimum > 0
+            else "All owner and service lines, ranked by % change."
+        )
+        blocks.append(Block(changes.for_sheet(biggest.increases, biggest), title=f"Biggest increases, {comparison}", note=note, money=money, percents=["Change %"]))
+        blocks.append(Block(changes.for_sheet(biggest.decreases, biggest), title=f"Biggest decreases, {comparison}", money=money, percents=["Change %"]))
+        blocks.append(Block(changes.for_sheet(biggest.new_lines, biggest), title=f"New cost lines, {comparison}", money=money, percents=["Change %"]))
+    if anomaly_frame is not None:
+        settings = config.changes
+        blocks.append(
+            Block(
+                anomaly_frame,
+                title=f"Anomalies on {plan.report_day:%d %b %Y}",
+                note=(
+                    f"Checks: unusual against the last {settings.anomaly_history_days} days (robust z-score of at least {settings.anomaly_z_threshold:g}), "
+                    f"same day last week ({settings.weekday_ratio:g} times or more), sustained 7-day rise ({settings.sustained_rise_pct:.0%} or more), "
+                    f"new and stopped cost lines, and Gemini cost per 1M tokens ({settings.unit_cost_ratio:g} times or more). "
+                    "Sorted by the amount above the usual level."
+                ),
+                money=["Report day", "Baseline", "Excess"],
+            )
+        )
     first_comparison_done = False
     for comparison in plan.comparisons:
         current = plan.period(comparison.target_key)
@@ -672,27 +701,6 @@ def _movers(included: pd.DataFrame, plan: ReportPlan, config: AppConfig) -> Shee
                     percents=["Change %"],
                 )
             )
-
-    if plan.report_type != MONTHLY:
-        day = plan.report_day
-        baseline = Period("baseline", "previous 7 days", day - timedelta(days=7), day - timedelta(days=1))
-        today = Period("today", f"{day:%d %b %Y}", day, day)
-        frame = period_table(included, ["owner_label", "service"], [today, baseline], drop_zero=True)
-        frame = frame.rename(columns={today.label: "Report day", baseline.label: "Average of previous 7 days"})
-        frame["Average of previous 7 days"] = frame["Average of previous 7 days"] / 7.0
-        frame["Difference"] = frame["Report day"] - frame["Average of previous 7 days"]
-        ratio = config.thresholds.anomaly_ratio
-        minimum = config.thresholds.anomaly_min_amount
-        spikes = frame[(frame["Difference"] >= minimum) & (frame["Report day"] >= ratio * frame["Average of previous 7 days"])]
-        spikes = spikes.sort_values("Difference", ascending=False).reset_index(drop=True).rename(columns={"owner_label": "Owner", "service": "Service"})
-        blocks.append(
-            Block(
-                spikes,
-                title=f"Spikes on {day:%d %b %Y}",
-                note=f"Owner and service combinations at least {ratio:g} times their 7-day average and at least {format_inr(minimum)} above it.",
-                money=["Report day", "Average of previous 7 days", "Difference"],
-            )
-        )
 
     new_since = plan.main_period.start
     main_period = plan.main_period
@@ -1127,6 +1135,8 @@ def build_report(
 
     management = build_management(included, plan, config)
     headline = _headline(included, plan)
+    biggest = changes.biggest_changes(management, plan, config)
+    anomaly_frame = anomalies.detect(included, plan, config)
 
     team_sheet, multi_teams = _team_view(main, plan)
     quality_sheet, quality_flags = _label_quality(main, included, plan, config, normalizer_merges or {}, multi_teams)
@@ -1164,7 +1174,7 @@ def build_report(
         *([gsu_result.sheet] if gsu_result is not None else []),
         _independent(main, plan),
         _daily_trend(included, plan),
-        _movers(included, plan, config),
+        _movers(included, plan, config, biggest, anomaly_frame),
         _unlabelled(main, plan, config, extras),
         quality_sheet,
         *([new_labels.build_sheet(label_checks, plan, config)] if label_checks else []),
@@ -1189,5 +1199,11 @@ def build_report(
         grand_totals=grand_totals,
         subject=subject,
         file_stem=stem,
-        extra={"new_labels": label_checks, "tokens_email": token_email, "gsu": gsu_result},
+        extra={
+            "new_labels": label_checks,
+            "tokens_email": token_email,
+            "gsu": gsu_result,
+            "biggest_changes": biggest,
+            "anomalies": anomaly_frame,
+        },
     )

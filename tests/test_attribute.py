@@ -78,10 +78,91 @@ def test_labelled_vector_search_keeps_owner_with_own_line(config):
     assert (bucket, owner_id, line) == (BUCKET_PORTFOLIO, "ratan_saxena", "Vector Search")
 
 
-@pytest.mark.parametrize("service, sku", [("Networking", "Network Internet Egress"), ("Vertex AI", "Gemini 3.5 Flash Text Input"), ("Secret Manager", "Secret versions")])
+@pytest.mark.parametrize("service, sku", [("Vertex AI", "Gemini 3.5 Flash Text Input"), ("Secret Manager", "Secret versions")])
 def test_stays_unlabelled(config, service, sku):
     bucket, owner_id, line, _ = run(config, MAIN, service, sku)
     assert (bucket, line) == (BUCKET_UNLABELLED, service)
+
+
+def _frame(rows):
+    import json
+
+    import pandas as pd
+
+    records = []
+    for service, labels, amount in rows:
+        records.append(
+            {
+                "usage_date": "2026-11-20",
+                "project_id": MAIN,
+                "project_name": MAIN,
+                "service": service,
+                "sku_id": "S",
+                "sku": f"{service} usage",
+                "cost_type": "regular",
+                "labels_json": json.dumps([{"key": k, "value": v} for k, v in labels.items()]),
+                "usage_unit": "seconds",
+                "usage_amount": 10.0,
+                "cost": amount,
+                "cost_eff_default": amount,
+                "cost_at_list": amount,
+                "credits": 0.0,
+                "row_count": 1,
+            }
+        )
+    return pd.DataFrame(records)
+
+
+def test_networking_split_equally(config):
+    from cost_reporter.pipeline import prepare_facts
+
+    facts, _ = prepare_facts(_frame([("Networking", {}, 100.0)]), config)
+    split = facts.groupby("owner")["amount"].sum().to_dict()
+    assert split == {"Sachin Thakkar": 50.0, "Ratan Saxena": 50.0}
+    assert set(facts["line_item"]) == {"Networking"}
+    assert facts["usage_amount"].sum() == 10.0
+
+
+def test_split_weights_and_extra_portfolio(tmp_path):
+    import shutil
+    from pathlib import Path
+
+    from cost_reporter.config import load_config
+    from cost_reporter.pipeline import prepare_facts
+
+    target = tmp_path / "config"
+    shutil.copytree(Path(__file__).resolve().parents[1] / "config", target)
+    text = (target / "rules.yaml").read_text(encoding="utf-8").replace(
+        "owners: [Sachin Thakkar, Ratan Saxena]", "owners: [Sachin Thakkar, Ratan Saxena, Yatish Bhatia]\n    weights: [50, 30, 20]"
+    )
+    (target / "rules.yaml").write_text(text, encoding="utf-8")
+    config = load_config(str(target))
+    facts, _ = prepare_facts(_frame([("Networking", {}, 200.0)]), config)
+    split = facts.groupby("owner")["amount"].sum().round(6).to_dict()
+    assert split == {"Sachin Thakkar": 100.0, "Ratan Saxena": 60.0, "Yatish Bhatia": 40.0}
+
+
+def test_default_owner_only_for_existing_services(config):
+    from cost_reporter.pipeline import prepare_facts
+
+    sachin = {"portfolio": "sachin_thakkar", "team": "t", "env": "prod", "app_owner": "a"}
+    facts, _ = prepare_facts(
+        _frame(
+            [
+                ("Secret Manager", sachin, 20.0),
+                ("Secret Manager", {}, 5.0),
+                ("AlloyDB", {}, 7.0),
+                ("Vertex AI", {}, 9.0),
+            ]
+        ),
+        config,
+    )
+    secret = facts[facts["service"] == "Secret Manager"]
+    assert set(secret["owner"]) == {"Sachin Thakkar"}
+    assert secret["amount"].sum() == 25.0
+    assert set(secret["line_item"]) == {"Secret Manager"}
+    assert facts.loc[facts["service"] == "AlloyDB", "bucket"].iloc[0] == BUCKET_UNLABELLED
+    assert facts.loc[facts["service"] == "Vertex AI", "bucket"].iloc[0] == BUCKET_UNLABELLED
 
 
 def test_unmapped_project(config):

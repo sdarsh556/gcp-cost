@@ -10,6 +10,78 @@ Builds the daily GCP cost workbook from the Cloud Billing detailed export in Big
 | 9th, 16th, 23rd | Day T-2, week (1-7, 8-14 or 15-21) and month to date |
 | Any other day | Day T-2 and month to date |
 
+On the 2nd, 9th, 16th and 23rd a second, short email follows the main report: `GCP Weekly Cost Report | 15-21 Nov 2026` or `GCP Monthly Cost Report | November 2026`. It has one line with the total and the Management View with only that week's or month's cost and % change. It goes to the same recipients.
+
+## Emails: % change, biggest changes and anomalies
+
+**Management View columns** (email and workbook):
+
+| Report | Columns |
+|---|---|
+| Daily | Previous day, report day, % change, month to date |
+| Weekly | Report day, week, % change against the previous 7 days, month to date |
+| Monthly | Month, % change against the previous month |
+| Summary email | Week or month, % change |
+
+- **Special cases:** "New" means there was no cost in the previous period, and -100% means the cost stopped.
+- **Colour:** red marks an increase of at least the minimum amount, green a decrease of at least that amount.
+
+**Minimum amounts:** none by default. Every line is ranked and highlighted, including small ones such as a line going from ₹2 to ₹40 (+1,900%). Setting `changes.min_amount` in `report.yaml` makes the ranking and highlighting ignore lines below that cost.
+
+**Biggest changes** (every email): owner and service lines compared with the previous period:
+- top 5 increases by %
+- top 3 decreases
+- new cost lines
+
+**Anomalies to question** (every email): checks on the report day for each owner and service line:
+1. Unusual against the last 28 days: a robust z-score of at least 3.5 against the median and normal spread.
+2. At least 1.5 times the same day last week.
+3. A sustained rise: the last 7 days at least 20% above the 7 days before, and at least the weekly minimum amount.
+4. A new cost line (no cost in the last 28 days), or a line whose cost stopped after 7 days of steady cost.
+5. Gemini cost per 1M tokens for an owner at least 1.3 times its 7-day average, for example after a model change or lost caching.
+
+Anomalies are sorted by the amount above the usual level. The email shows the top 5; the Movers and Anomalies sheet has all of them.
+
+**Label changes** (every email and the Label Changes sheet): the labels that are new, and the labels that are missing, compared with the previous period. The comparison is the day before on daily runs, both the day before and the previous 7 days on weekly runs, and the previous month on monthly runs. For a missing label, the sheet shows the last date it was seen and whether the key is still used with other values.
+
+All of these settings can be changed in an optional `changes` section of `report.yaml`:
+
+```yaml
+changes:
+  min_amount:
+    daily: 0
+    weekly: 0
+    monthly: 0
+  top_increases: 5
+  top_decreases: 3
+  anomaly_email_max: 5
+  anomaly_z_threshold: 3.5
+  weekday_ratio: 1.5
+  sustained_rise_pct: 0.2
+  unit_cost_ratio: 1.3
+```
+
+## Archive in Cloud Storage
+
+When `output.gcs_uri` is set, each run that sends an email saves its files under the report day:
+
+```
+gs://<bucket>/<prefix>/2026/11/21/
+```
+
+| File | Contents |
+|---|---|
+| `GCP_Cost_Report_..._<type>.xlsx` | Workbook as attached to the email |
+| `GCP_Cost_Report_..._<type>_full.xlsx` | Full workbook including the Data sheet |
+| `GSU_Economics_<date>.xlsx` | The GSU Economics sheet on its own |
+| `gsu_hourly_<date>.csv` | Hourly GSU figures |
+| `management_view.csv` | Management View with % change |
+| `email_main.html`, `email_summary.html` | The email bodies as sent (the summary email only on weekly and monthly runs) |
+| `manifest.json` | Run date, report type, periods, totals, which emails were sent, file list |
+
+- **Test runs:** runs with `--no-email` are not archived. Add `--archive` to archive one anyway, or `--no-archive` to skip archiving on a real run.
+- **Re-runs:** a re-run of the same report day writes into the same folder. Turn on object versioning on the bucket to keep the earlier copies.
+
 Definitions:
 
 - **Days:** IST days, 00:00 to 23:59 (`DATE(usage_start_time, 'Asia/Kolkata')`).
@@ -25,7 +97,9 @@ The engine assigns every billing row to exactly one line. The first matching rul
 2. **Owner projects** (`project_owners.yaml`): the whole project goes to its owner, as one line named after the project.
 3. **Portfolio label** in `il-gcp-prj-aiagentspace-ss`: the row goes to that portfolio, one line per service. Vector Search gets its own line.
 4. **Unlabelled reassignments** (`rules.yaml`, `unlabelled_reassignments`): Vector Search, BigQuery, Firestore, Cloud Run, Cloud Storage and Compute Engine go to Sachin Thakkar; Backup and DR goes to Prakash Choudhary; Cloud Logging and Pub/Sub go to Steve Dsouza. Each is merged into the owner's existing line for that service.
-5. **Everything else** in the main project stays in UNLABELLED, for example Networking and unlabelled Vertex AI. A project missing from `project_owners.yaml` appears under UNMAPPED PROJECTS.
+5. **Split services** (`rules.yaml`, `unlabelled_splits`): unlabelled Networking is split equally between Sachin Thakkar and Ratan Saxena, and added to each one's Networking line. Add owners to the list to include more portfolios. Add `weights`, for example `[60, 40]`, for an unequal split.
+6. **Default owner** (`rules.yaml`, `unlabelled_default_owner`): any other unlabelled service except Vertex AI goes to Sachin Thakkar, but only if he already has cost for that service. For example, unlabelled BigQuery is added to his BigQuery line, while a new service such as AlloyDB stays in UNLABELLED until you add a rule for it.
+7. **Everything else** in the main project stays in UNLABELLED, including unlabelled Vertex AI. A project missing from `project_owners.yaml` appears under UNMAPPED PROJECTS.
 
 The run fails if the attributed total does not equal the regular usage total.
 
@@ -214,7 +288,9 @@ To re-run a past day without touching history:
 .\.venv\Scripts\python.exe -m cost_reporter run --report-date 2026-11-20 --no-history --no-email
 ```
 
-`--force-email` resends a report that was already emailed.
+Each email is also recorded on its own in `email_log`, so a retry after a partial failure sends only the email that is missing.
+
+`--force-email` resends a report that was already emailed. `--email main` or `--email summary` sends only one of the two emails on a weekly or monthly run.
 
 ## Workbook sheets
 

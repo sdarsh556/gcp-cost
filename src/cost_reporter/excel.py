@@ -17,6 +17,8 @@ HEADER_FILL = "#1F3864"
 TOTAL_FILL = "#D9E1F2"
 GRAND_FILL = "#B4C6E7"
 MAX_WIDTH = 60
+UP_COLOR = "#C00000"
+DOWN_COLOR = "#2E7D32"
 
 
 class Formats:
@@ -42,6 +44,25 @@ class Formats:
         self.mv_total_value = workbook.add_format({**base, **border, "bold": True, "bg_color": TOTAL_FILL, "num_format": INR_0})
         self.mv_grand_label = workbook.add_format({**base, **border, "bold": True, "bg_color": GRAND_FILL})
         self.mv_grand_value = workbook.add_format({**base, **border, "bold": True, "bg_color": GRAND_FILL, "num_format": INR_0})
+        self._workbook = workbook
+        self._base = base
+        self._border = border
+        self._pct_cache: dict[tuple[str, str], object] = {}
+
+    def mv_pct(self, kind: str, direction: str):
+        key = (kind, direction)
+        if key not in self._pct_cache:
+            spec = {**self._base, **self._border, "num_format": "+0.0%;-0.0%;0.0%", "align": "right"}
+            if kind == "total":
+                spec.update({"bold": True, "bg_color": TOTAL_FILL})
+            elif kind == "grand":
+                spec.update({"bold": True, "bg_color": GRAND_FILL})
+            if direction == "up":
+                spec["font_color"] = UP_COLOR
+            elif direction == "down":
+                spec["font_color"] = DOWN_COLOR
+            self._pct_cache[key] = self._workbook.add_format(spec)
+        return self._pct_cache[key]
 
 
 def _cell(value):
@@ -206,18 +227,19 @@ def write_sheets(path: Path, sheets: list[Sheet]) -> Path:
 
 def _write_management(workbook: xlsxwriter.Workbook, formats: Formats, report) -> None:
     from .analysis import MVRow
+    from .changes import highlight, management_columns, row_change
 
     f = formats
     plan = report.plan
     sheet = workbook.add_worksheet("Management View")
-    labels = [p.label for p in plan.periods]
+    columns = management_columns(plan)
     sheet.write(0, 0, "GCP cost by portfolio", f.title)
     sheet.write(1, 0, f"{plan.describe()}. Usage cost in INR, {report.config.timezone} days, before credits; tax excluded.", f.subtitle)
     header_row = 3
     sheet.write(header_row, 0, "Portfolio", f.mv_header)
     sheet.write(header_row, 1, "Service / Line Item", f.mv_header)
-    for index, label in enumerate(labels):
-        sheet.write(header_row, 2 + index, f"Total Cost ({label})", f.mv_header)
+    for index, column in enumerate(columns):
+        sheet.write(header_row, 2 + index, column.header, f.mv_header)
     sheet.set_row(header_row, 30)
 
     rows: list[MVRow] = report.management
@@ -240,8 +262,16 @@ def _write_management(workbook: xlsxwriter.Workbook, formats: Formats, report) -
             else:
                 line_format, value_format = f.mv_line, f.mv_value
             sheet.write(row_index, 1, row.line, line_format)
-            for index, label in enumerate(labels):
-                sheet.write_number(row_index, 2 + index, row.values.get(label, 0.0), value_format)
+            for index, column in enumerate(columns):
+                if column.kind == "pct":
+                    _, _, value, text = row_change(row, plan)
+                    pct_format = f.mv_pct(row.kind, highlight(row, plan, report.config))
+                    if value is None:
+                        sheet.write_string(row_index, 2 + index, text, pct_format)
+                    else:
+                        sheet.write_number(row_index, 2 + index, value, pct_format)
+                else:
+                    sheet.write_number(row_index, 2 + index, row.values.get(column.label, 0.0), value_format)
             row_index += 1
         head = segment[0]
         group_format = f.mv_grand_label if head.kind == "grand" else f.mv_group
@@ -255,7 +285,7 @@ def _write_management(workbook: xlsxwriter.Workbook, formats: Formats, report) -
         sheet.write(row_index + 1, 0, footnote, f.note)
     sheet.set_column(0, 0, 26)
     sheet.set_column(1, 1, 42)
-    sheet.set_column(2, 1 + len(labels), 22)
+    sheet.set_column(2, 1 + len(columns), 22)
     sheet.freeze_panes(header_row + 1, 0)
     sheet.set_landscape()
     sheet.fit_to_pages(1, 0)

@@ -54,6 +54,16 @@ unlabelled_reassignments:
     services: [Cloud Pub/Sub, Pub/Sub]
     owner: Steve Dsouza
 
+unlabelled_splits:
+  - id: networking
+    services: [Networking]
+    owners: [Sachin Thakkar, Ratan Saxena]
+
+unlabelled_default_owner:
+  owner: Sachin Thakkar
+  exclude_services: [Vertex AI]
+  only_existing_services: true
+
 labelled_line_items:
   - id: vector_search
     sku_regex: '(?i)vector search|matching engine'

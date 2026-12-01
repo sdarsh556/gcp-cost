@@ -25,6 +25,11 @@ METHOD_REASSIGN = "unlabelled_reassignment"
 METHOD_UNLABELLED = "unlabelled"
 METHOD_UNMAPPED = "unmapped_project"
 METHOD_EXCLUDED = "excluded_cost_type"
+METHOD_SPLIT = "unlabelled_split"
+METHOD_DEFAULT = "unlabelled_default_owner"
+
+SPLIT_OWNER = "__split__"
+SCALED_COLUMNS = ("amount", "cost", "cost_eff_default", "cost_at_list", "credits", "usage_amount")
 
 KEY_COLUMNS = ["project_id", "service", "sku_id", "sku", "cost_type", "_portfolio_key"]
 DECISION_COLUMNS = ["bucket", "owner_id", "owner", "line_item", "method", "rule_id"]
@@ -65,6 +70,10 @@ def decide(config: AppConfig, project_id: str, service: str, sku_id: str, sku: s
                     line = rule.line_item
                     break
             return (BUCKET_PORTFOLIO, portfolio, config.owner_display(portfolio), line, METHOD_LABEL, "")
+        for rule in config.split_rules:
+            if rule.matcher.matches(project_id, service, sku_id, sku, config.main_project):
+                owners = ", ".join(config.owner_display(owner) for owner, _ in rule.shares)
+                return (BUCKET_PORTFOLIO, SPLIT_OWNER, f"Split: {owners}", rule.line_item or service, METHOD_SPLIT, rule.id)
         for rule in config.reassign_rules:
             if rule.matcher.matches(project_id, service, sku_id, sku, config.main_project):
                 return (BUCKET_PORTFOLIO, rule.owner_id, config.owner_display(rule.owner_id), rule.line_item or service, METHOD_REASSIGN, rule.id)
@@ -82,9 +91,60 @@ def attribute(df: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
     decision_frame = pd.DataFrame(decisions, columns=DECISION_COLUMNS)
     table = pd.concat([unique, decision_frame], axis=1)
     out = out.merge(table, on=KEY_COLUMNS, how="left").drop(columns=["_portfolio_key"])
+    out = _expand_splits(out, config)
+    out = _apply_default_owner(out, config)
     out["owner_label"] = np.where(out["bucket"] == BUCKET_CENTRAL, out["line_item"], out["owner"])
     validate_attribution(out)
     return out
+
+
+def _expand_splits(df: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
+    mask = df["method"] == METHOD_SPLIT
+    if not mask.any():
+        return df
+    rules = {rule.id: rule for rule in config.split_rules}
+    shares_per_row = [rules[rule_id].shares if is_split else ((None, 1.0),) for is_split, rule_id in zip(mask, df["rule_id"])]
+    repeats = [len(shares) for shares in shares_per_row]
+    out = df.loc[df.index.repeat(repeats)].reset_index(drop=True)
+    flat = [pair for shares in shares_per_row for pair in shares]
+    factors = np.array([share for _, share in flat], dtype=float)
+    for column in SCALED_COLUMNS:
+        if column in out.columns:
+            out[column] = out[column].to_numpy(dtype=float) * factors
+    owners = [owner for owner, _ in flat]
+    split_mask = np.array([owner is not None for owner in owners])
+    out.loc[split_mask, "owner_id"] = [owner for owner in owners if owner is not None]
+    out.loc[split_mask, "owner"] = [config.owner_display(owner) for owner in owners if owner is not None]
+    return out
+
+
+def _apply_default_owner(df: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
+    rule = config.default_owner
+    if rule is None:
+        return df
+    service_key = df["service"].fillna("").str.strip().str.lower()
+    candidates = (df["bucket"] == BUCKET_UNLABELLED) & (df["project_id"] == config.main_project) & ~service_key.isin(rule.exclude_services)
+    if not candidates.any():
+        return df
+    if rule.only_existing_services:
+        owned = (
+            (df["owner_id"] == rule.owner_id)
+            & (df["project_id"] == config.main_project)
+            & df["method"].isin([METHOD_LABEL, METHOD_REASSIGN, METHOD_SPLIT])
+            & (df["amount"].abs() > 0)
+        )
+        existing = set(service_key[owned])
+        candidates &= service_key.isin(existing)
+    if not candidates.any():
+        return df
+    df = df.copy()
+    df.loc[candidates, "bucket"] = BUCKET_PORTFOLIO
+    df.loc[candidates, "owner_id"] = rule.owner_id
+    df.loc[candidates, "owner"] = config.owner_display(rule.owner_id)
+    df.loc[candidates, "line_item"] = df.loc[candidates, "service"]
+    df.loc[candidates, "method"] = METHOD_DEFAULT
+    df.loc[candidates, "rule_id"] = "default_owner"
+    return df
 
 
 def validate_attribution(df: pd.DataFrame) -> None:

@@ -92,9 +92,32 @@ def test_biu_labels_counted(config):
     assert set(day.detail["Label key"]) == {"application", "env"}
 
 
-def test_monthly_has_no_checks(config):
-    rows = [row(date(2026, 11, 30), {"portfolio": "sachin_thakkar"})]
-    assert checks_for(config, rows, date(2026, 12, 2)) == []
+def test_monthly_check_compares_months(config):
+    rows = [
+        row(date(2026, 10, 5), {"portfolio": "sachin_thakkar", "team": "old_team"}),
+        row(date(2026, 11, 30), {"portfolio": "sachin_thakkar", "team": "new_team"}),
+    ]
+    checks = checks_for(config, rows, date(2026, 12, 2))
+    assert [c.name for c in checks] == ["Month"]
+    month = checks[0]
+    assert set(zip(month.detail["Label key"], month.detail["Label value"])) == {("team", "new_team")}
+    assert set(zip(month.missing["Label key"], month.missing["Label value"])) == {("team", "old_team")}
+
+
+def test_missing_labels_against_previous_day(config):
+    rows = [
+        row(date(2026, 11, 19), {"portfolio": "ratan_saxena", "team": "motor_ai", "env": "prod", "data_type": "pii"}),
+        row(date(2026, 11, 19), {"portfolio": "yatish_bhatia", "team": "muse"}),
+        row(date(2026, 11, 20), {"portfolio": "ratan_saxena", "team": "motor_ai", "env": "uat"}),
+    ]
+    day = checks_for(config, rows, date(2026, 11, 22))[0]
+    missing = day.missing.set_index(["Label key", "Label value"])
+    assert set(missing.index) == {("env", "prod"), ("data_type", "pii"), ("portfolio", "yatish_bhatia"), ("team", "muse")}
+    assert missing.loc[("env", "prod"), "Key still used"] == "Yes, with other values"
+    assert missing.loc[("data_type", "pii"), "Key still used"] == "No, key missing"
+    assert str(missing.loc[("team", "muse"), "Last date seen"]) == "2026-11-19"
+    assert day.missing_count == 4
+    assert "4 missing label(s)" in day.headline
 
 
 def test_owner_added_to_config_leaves_unmapped(tmp_path):

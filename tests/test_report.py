@@ -28,6 +28,7 @@ EXPECTED_SHEETS = [
     "Movers and Anomalies",
     "Unlabelled",
     "Label Quality",
+    "Label Changes",
     "Reconciliation",
     "Allocation Audit",
     "Data",
@@ -44,10 +45,7 @@ def build(config, run_date, tmp_path, report_type=None):
 def test_workbook_and_totals(config, tmp_path, run_date):
     report, workbook, preview = build(config, run_date, tmp_path)
     assert workbook.exists() and preview.exists()
-    expected = list(EXPECTED_SHEETS)
-    if report.plan.report_type != "monthly":
-        expected.insert(expected.index("Label Quality") + 1, "New Labels")
-    assert load_workbook(workbook, read_only=True).sheetnames == expected
+    assert load_workbook(workbook, read_only=True).sheetnames == EXPECTED_SHEETS
 
     labels = [p.label for p in report.plan.periods]
     grand = [row for row in report.management if row.kind == "grand"]
@@ -67,7 +65,9 @@ def test_management_view_content(config, tmp_path):
     assert ("Sachin Thakkar", "Vector Search") in groups
     assert ("Prakash Choudhary", "Backup and DR Service") in groups
     assert ("Parag Lokhande", "BIU (Prod)") in groups
-    assert ("UNLABELLED", "Networking") in groups
+    assert ("UNLABELLED", "Networking") not in groups
+    assert ("Sachin Thakkar", "Networking") in groups and ("Ratan Saxena", "Networking") in groups
+    assert ("UNLABELLED", "Secret Manager") in groups
     assert ("UNMAPPED PROJECTS", "il-gcp-prj-logmon-prod") in groups
     ratan_lines = [row for row in report.management if row.group == "Ratan Saxena" and row.line == "Vertex AI"]
     assert len(ratan_lines) == 1
@@ -107,7 +107,7 @@ def test_email_render_and_message(config, tmp_path):
     subject, html_body, text_body = render_email(report)
     assert subject == "GCP Cost Report | 21 Nov 2026 | Week 15-21 Nov 2026 | MTD 01-21 Nov 2026"
     assert "Grand Total" in html_body and "Grand Total" in text_body
-    assert "New labels" in html_body and "Week check" in html_body and "Day check" in html_body
+    assert "Label changes" in html_body and "Week check" in html_body and "Day check" in html_body
     assert "Billed tokens by owner" in html_body
     assert "GSU economics" not in html_body and "GSU economics" not in text_body
     assert "Shared only: bypasses the GSUs" not in html_body

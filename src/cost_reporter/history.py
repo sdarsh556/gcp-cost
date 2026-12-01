@@ -48,6 +48,17 @@ GSU_HOURS_SCHEMA = [
 ]
 
 
+EMAIL_LOG_SCHEMA = [
+    ("run_id", "STRING"),
+    ("run_date", "DATE"),
+    ("report_type", "STRING"),
+    ("email_kind", "STRING"),
+    ("subject", "STRING"),
+    ("recipients", "INT64"),
+    ("sent_at", "TIMESTAMP"),
+]
+
+
 @dataclass
 class HistoryData:
     previous_run_date: date | None = None
@@ -83,6 +94,7 @@ class HistoryStore:
             (self.run_log, RUN_LOG_SCHEMA),
             (self.daily_totals, DAILY_TOTALS_SCHEMA),
             (self.gsu_hours, GSU_HOURS_SCHEMA),
+            (self.email_log, EMAIL_LOG_SCHEMA),
         ):
             table = bq.Table(table_id, schema=[bq.SchemaField(name, kind) for name, kind in schema])
             if table_id != self.run_log:
@@ -115,14 +127,46 @@ class HistoryStore:
         self.client.load_table_from_json(rows, self.gsu_hours, job_config=job_config).result()
         log.info("GSU hours for run %s recorded (%d rows)", run_id, len(rows))
 
-    def already_sent(self, run_date: date, report_type: str) -> bool:
+    @property
+    def email_log(self) -> str:
+        return f"{self.dataset}.email_log"
+
+    def already_sent(self, run_date: date, report_type: str, kind: str = "main") -> bool:
+        sql = f"""
+SELECT COUNT(*) AS sent
+FROM `{self.email_log}`
+WHERE run_date = @run_date AND report_type = @report_type AND email_kind = @kind
+"""
+        frame = self.runner.query_df("history_already_sent", sql, {"run_date": run_date, "report_type": report_type, "kind": kind})
+        if bool(len(frame)) and int(frame.iloc[0]["sent"]) > 0:
+            return True
+        if kind != "main":
+            return False
         sql = f"""
 SELECT COUNT(*) AS sent
 FROM `{self.run_log}`
 WHERE run_date = @run_date AND report_type = @report_type AND email_sent
 """
-        frame = self.runner.query_df("history_already_sent", sql, {"run_date": run_date, "report_type": report_type})
+        frame = self.runner.query_df("history_already_sent_legacy", sql, {"run_date": run_date, "report_type": report_type})
         return bool(len(frame)) and int(frame.iloc[0]["sent"]) > 0
+
+    def record_email(self, run_id: str, run_date: date, report_type: str, kind: str, subject: str, recipients: int, sent_at: datetime) -> None:
+        bq = self._bigquery
+        row = {
+            "run_id": run_id,
+            "run_date": run_date.isoformat(),
+            "report_type": report_type,
+            "email_kind": kind,
+            "subject": subject,
+            "recipients": int(recipients),
+            "sent_at": sent_at.isoformat(),
+        }
+        job_config = bq.LoadJobConfig(
+            schema=[bq.SchemaField(name, kind_) for name, kind_ in EMAIL_LOG_SCHEMA],
+            write_disposition=bq.WriteDisposition.WRITE_APPEND,
+        )
+        self.client.load_table_from_json([row], self.email_log, job_config=job_config).result()
+        log.info("Email '%s' recorded in %s", kind, self.email_log)
 
     def load(self, run_date: date, previous_month_last_day: date) -> HistoryData:
         data = HistoryData()

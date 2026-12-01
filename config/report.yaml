@@ -84,4 +84,4 @@ history:
 
 output:
   local_dir: output
-  gcs_uri: ""
+  gcs_uri: gs://il-gcp-gcs-cost-automation-center

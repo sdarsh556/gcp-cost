@@ -96,6 +96,21 @@ class LineItemRule:
     line_item: str
 
 
+@dataclass(frozen=True)
+class SplitRule:
+    id: str
+    matcher: Matcher
+    shares: tuple[tuple[str, float], ...]
+    line_item: str | None
+
+
+@dataclass(frozen=True)
+class DefaultOwnerRule:
+    owner_id: str
+    exclude_services: tuple[str, ...]
+    only_existing_services: bool
+
+
 @dataclass
 class EmailConfig:
     enabled: bool = True
@@ -114,6 +129,10 @@ class EmailConfig:
     attach_workbook: bool = True
     max_attachment_mb: float = 5.0
     include_gsu_section: bool = False
+    summary_enabled: bool = True
+    summary_weekly_subject: str = "GCP Weekly Cost Report"
+    summary_monthly_subject: str = "GCP Monthly Cost Report"
+    summary_include_footnote: bool = True
     timeout_seconds: int = 60
 
     def missing_fields(self) -> list[str]:
@@ -172,6 +191,27 @@ class Thresholds:
 
 
 @dataclass
+class ChangesConfig:
+    min_amount_daily: float = 0.0
+    min_amount_weekly: float = 0.0
+    min_amount_monthly: float = 0.0
+    top_increases: int = 5
+    top_decreases: int = 3
+    top_new: int = 5
+    anomaly_email_max: int = 5
+    anomaly_history_days: int = 28
+    anomaly_min_history_days: int = 14
+    anomaly_z_threshold: float = 3.5
+    anomaly_scale_floor: float = 0.10
+    weekday_ratio: float = 1.5
+    sustained_rise_pct: float = 0.20
+    unit_cost_ratio: float = 1.3
+
+    def min_amount(self, report_type: str) -> float:
+        return {"daily": self.min_amount_daily, "weekly": self.min_amount_weekly, "monthly": self.min_amount_monthly}.get(report_type, self.min_amount_daily)
+
+
+@dataclass
 class AppConfig:
     billing_table: str
     query_project: str | None
@@ -210,6 +250,9 @@ class AppConfig:
     fingerprint: str = ""
     unassigned_projects: list[str] = field(default_factory=list)
     gsu: GsuConfig = field(default_factory=GsuConfig)
+    changes: ChangesConfig = field(default_factory=ChangesConfig)
+    split_rules: list[SplitRule] = field(default_factory=list)
+    default_owner: DefaultOwnerRule | None = None
 
     @property
     def label_projects(self) -> list[str]:
@@ -233,6 +276,9 @@ class AppConfig:
         ids.update(self.portfolio_aliases.values())
         ids.update(self.project_owners.values())
         ids.update(rule.owner_id for rule in self.reassign_rules)
+        ids.update(owner for rule in self.split_rules for owner, _ in rule.shares)
+        if self.default_owner is not None:
+            ids.add(self.default_owner.owner_id)
         return ids
 
     def project_mode(self, project_id: str) -> str:
@@ -373,6 +419,19 @@ def load_config(location: str | None = None) -> AppConfig:
     genai = report.get("genai") or {}
     thresholds = Thresholds(**{k: v for k, v in (report.get("thresholds") or {}).items() if k in Thresholds.__dataclass_fields__})
 
+    changes_raw = report.get("changes") or {}
+    changes = ChangesConfig()
+    for name, value in changes_raw.items():
+        if name == "min_amount" and isinstance(value, dict):
+            for kind, amount in value.items():
+                attribute = f"min_amount_{kind}"
+                if attribute in ChangesConfig.__dataclass_fields__:
+                    setattr(changes, attribute, float(amount))
+        elif name in ChangesConfig.__dataclass_fields__:
+            setattr(changes, name, type(getattr(changes, name))(value))
+        else:
+            errors.append(f"report.yaml: unknown setting changes.{name}")
+
     email_raw = report.get("email") or {}
     email = EmailConfig(**{k: v for k, v in email_raw.items() if k in EmailConfig.__dataclass_fields__})
     email.to = _as_list(email.to)
@@ -487,6 +546,53 @@ def load_config(location: str | None = None) -> AppConfig:
             continue
         line_item_rules.append(LineItemRule(rule_id, _matcher(spec, where, errors), str(spec["line_item"]).strip()))
 
+    split_rules: list[SplitRule] = []
+    for index, spec in enumerate(rules.get("unlabelled_splits") or []):
+        rule_id = str(spec.get("id") or f"split_{index + 1}")
+        where = f"rules.yaml unlabelled_splits[{rule_id}]"
+        owners = [_portfolio_id(owner, portfolio_aliases) for owner in _as_list(spec.get("owners"))]
+        owners = [owner for owner in owners if owner]
+        if not owners:
+            errors.append(f"{where}: owners must list at least one portfolio")
+            continue
+        if len(set(owners)) != len(owners):
+            errors.append(f"{where}: an owner is listed twice")
+            continue
+        raw_weights = spec.get("weights")
+        if raw_weights in (None, "", []):
+            weights_list = [1.0] * len(owners)
+        else:
+            try:
+                weights_list = [float(w) for w in (raw_weights if isinstance(raw_weights, (list, tuple)) else [raw_weights])]
+            except (TypeError, ValueError):
+                errors.append(f"{where}: weights must be numbers")
+                continue
+            if len(weights_list) != len(owners) or any(w < 0 for w in weights_list) or sum(weights_list) <= 0:
+                errors.append(f"{where}: weights must be one non-negative number per owner, with a positive total")
+                continue
+        total = sum(weights_list)
+        split_rules.append(
+            SplitRule(
+                id=rule_id,
+                matcher=_matcher(spec, where, errors),
+                shares=tuple((owner, weight / total) for owner, weight in zip(owners, weights_list)),
+                line_item=(str(spec["line_item"]).strip() if spec.get("line_item") else None),
+            )
+        )
+
+    default_owner = None
+    default_spec = rules.get("unlabelled_default_owner")
+    if default_spec:
+        owner = _portfolio_id(default_spec.get("owner"), portfolio_aliases) if default_spec.get("owner") else ""
+        if not owner:
+            errors.append("rules.yaml unlabelled_default_owner: owner is required")
+        else:
+            default_owner = DefaultOwnerRule(
+                owner_id=owner,
+                exclude_services=tuple(s.strip().lower() for s in _as_list(default_spec.get("exclude_services"))),
+                only_existing_services=bool(default_spec.get("only_existing_services", True)),
+            )
+
     gsu_raw = report.get("gsu") or {}
     gsu = GsuConfig(**{k: v for k, v in gsu_raw.items() if k in GsuConfig.__dataclass_fields__ and k != "token_weights"})
     weights = dict(DEFAULT_TOKEN_WEIGHTS)
@@ -548,5 +654,8 @@ def load_config(location: str | None = None) -> AppConfig:
         source=source,
         fingerprint=digest.hexdigest()[:12],
         unassigned_projects=unassigned_projects,
+        changes=changes,
+        split_rules=split_rules,
+        default_owner=default_owner,
         gsu=gsu,
     )

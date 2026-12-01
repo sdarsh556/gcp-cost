@@ -19,9 +19,13 @@ from .discovery import portfolio_key_aliases
 from .excel import write_report
 from .gsu import GsuInputs, hour_window
 from .history import HistoryData, HistoryStore
-from .mailer import build_message, render_email, render_failure, send_message
+from .mailer import build_message, render_email, render_failure, render_summary_email, send_message
 from .normalize import LabelNormalizer
-from .periods import ReportPlan, build_plan, month_end
+from .periods import MONTHLY, WEEKLY, ReportPlan, build_plan, month_end
+
+EMAIL_MAIN = "main"
+EMAIL_SUMMARY = "summary"
+EMAIL_CHOICES = ("both", EMAIL_MAIN, EMAIL_SUMMARY)
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +41,12 @@ class RunResult:
     email_preview: Path
     email_sent: bool
     workbook_uri: str = ""
+    summary_sent: bool = False
+    summary_preview: Path | None = None
+
+
+def has_summary(config: AppConfig, plan: ReportPlan) -> bool:
+    return config.email.summary_enabled and plan.report_type in (WEEKLY, MONTHLY)
 
 
 def today_in(config: AppConfig) -> date:
@@ -175,20 +185,6 @@ def collect_gsu(runner, config: AppConfig, plan: ReportPlan, monitoring=None) ->
     return inputs
 
 
-def upload_to_gcs(path: Path, uri: str, report_day: date) -> str:
-    from google.cloud import storage
-
-    without_scheme = uri[len("gs://"):]
-    bucket_name, _, prefix = without_scheme.partition("/")
-    prefix = prefix.strip("/")
-    blob_name = "/".join(part for part in (prefix, f"{report_day:%Y}", f"{report_day:%m}", path.name) if part)
-    client = storage.Client()
-    client.bucket(bucket_name).blob(blob_name).upload_from_filename(str(path))
-    target = f"gs://{bucket_name}/{blob_name}"
-    log.info("Workbook archived to %s", target)
-    return target
-
-
 def resolve_output_dir(config: AppConfig, output_dir: str | None) -> Path:
     return Path(output_dir or os.environ.get("OUTPUT_DIR") or config.output_dir)
 
@@ -257,6 +253,13 @@ def generate(
     _, html_body, _ = render_email(report, attachment_status(config, email_workbook))
     preview = output_dir / f"{report.file_stem}_email.html"
     preview.write_text(html_body, encoding="utf-8")
+    previews = {EMAIL_MAIN: preview}
+    if has_summary(config, plan):
+        _, summary_html, _ = render_summary_email(report)
+        summary_preview = output_dir / f"{report.file_stem}_summary_email.html"
+        summary_preview.write_text(summary_html, encoding="utf-8")
+        previews[EMAIL_SUMMARY] = summary_preview
+    report.extra["previews"] = previews
     log.info("Full workbook written to %s (%.1f MB)", workbook, _size_mb(workbook))
     log.info("Email workbook written to %s (%.1f MB)", email_workbook, _size_mb(email_workbook))
     return report, workbook, preview
@@ -282,18 +285,34 @@ def attachment_status(config: AppConfig, email_workbook: Path) -> tuple[bool, st
     return True, "The attached workbook contains the full analysis. The day-level Data sheet is only in the full workbook saved by the job."
 
 
-def send_report_email(config: AppConfig, report: Report, workbook: Path) -> None:
+def _check_email_settings(config: AppConfig) -> None:
     missing = config.email.missing_fields()
     if missing:
         raise ConfigError("Email is enabled but these settings are empty in report.yaml: " + ", ".join(missing))
+
+
+def send_report_email(config: AppConfig, report: Report, workbook: Path) -> str:
+    _check_email_settings(config)
     email_workbook = report.extra.get("email_workbook", workbook)
     attach, note = attachment_status(config, email_workbook)
     if not attach and config.email.attach_workbook:
         log.warning("Email workbook is %.1f MB, over the %g MB limit; sending without attachment", _size_mb(email_workbook), config.email.max_attachment_mb)
     subject, html_body, text_body = render_email(report, (attach, note))
+    preview = report.extra.get("previews", {}).get(EMAIL_MAIN)
+    if preview is not None:
+        Path(preview).write_text(html_body, encoding="utf-8")
     attachments = [email_workbook] if attach else []
     message = build_message(config.email, subject, html_body, text_body, config.email.to, config.email.cc, attachments)
     send_message(config.email, message, config.email.to + config.email.cc)
+    return subject
+
+
+def send_summary_email(config: AppConfig, report: Report) -> str:
+    _check_email_settings(config)
+    subject, html_body, text_body = render_summary_email(report)
+    message = build_message(config.email, subject, html_body, text_body, config.email.to, config.email.cc)
+    send_message(config.email, message, config.email.to + config.email.cc)
+    return subject
 
 
 def send_failure_email(config: AppConfig, run_date: date, error: str) -> None:
@@ -314,7 +333,12 @@ def execute_run(
     force_email: bool = False,
     output_dir: str | None = None,
     runner=None,
+    email_kinds: str = "both",
+    archive: bool | None = None,
+    monitoring=None,
 ) -> RunResult:
+    if email_kinds not in EMAIL_CHOICES:
+        raise ValueError(f"email_kinds must be one of {EMAIL_CHOICES}")
     if runner is None:
         from .bq import BigQueryRunner
 
@@ -335,24 +359,42 @@ def execute_run(
             store, history = None, None
 
     out_dir = resolve_output_dir(config, output_dir)
-    report, workbook, preview = generate(config, runner, plan, out_dir, history)
+    report, workbook, preview = generate(config, runner, plan, out_dir, history, monitoring=monitoring)
 
-    workbook_uri = ""
-    if config.output_gcs_uri:
-        try:
-            workbook_uri = upload_to_gcs(workbook, config.output_gcs_uri, plan.report_day)
-        except Exception as exc:
-            log.warning("Workbook archive to GCS failed: %s", exc)
-
-    email_sent = False
+    sent = {EMAIL_MAIN: False}
+    wanted = [EMAIL_MAIN, EMAIL_SUMMARY] if email_kinds == "both" else [email_kinds]
+    if has_summary(config, plan):
+        sent[EMAIL_SUMMARY] = False
+    else:
+        wanted = [kind for kind in wanted if kind != EMAIL_SUMMARY]
     if send_email and config.email.enabled:
-        if store is not None and not force_email and store.already_sent(run_date, plan.report_type):
-            log.info("A %s report for %s was already emailed; skipping email (use --force-email to resend)", plan.report_type, run_date)
-        else:
-            send_report_email(config, report, workbook)
-            email_sent = True
+        for kind in wanted:
+            if store is not None and not force_email and store.already_sent(run_date, plan.report_type, kind):
+                log.info("The %s email of the %s report for %s was already sent; skipping it (use --force-email to resend)", kind, plan.report_type, run_date)
+                continue
+            subject = send_report_email(config, report, workbook) if kind == EMAIL_MAIN else send_summary_email(config, report)
+            sent[kind] = True
+            if store is not None:
+                try:
+                    store.record_email(run_id, run_date, plan.report_type, kind, subject, len(config.email.to) + len(config.email.cc), datetime.now(timezone.utc))
+                except Exception as exc:
+                    log.warning("Recording the %s email failed: %s", kind, exc)
     elif not send_email:
         log.info("Email skipped (--no-email)")
+    email_sent = sent[EMAIL_MAIN]
+
+    workbook_uri = ""
+    should_archive = archive if archive is not None else any(sent.values())
+    if config.output_gcs_uri and should_archive:
+        try:
+            from . import archive as archiver
+
+            files = archiver.prepare_files(report, workbook, out_dir, sent)
+            workbook_uri = archiver.upload(files, config.output_gcs_uri, plan.report_day)
+        except Exception as exc:
+            log.warning("Archive to GCS failed: %s", exc)
+    elif should_archive and not config.output_gcs_uri:
+        log.info("Archive skipped: output.gcs_uri is not set in report.yaml")
 
     if store is not None:
         try:
@@ -382,4 +424,12 @@ def execute_run(
             except Exception as exc:
                 log.warning("Recording GSU history failed: %s", exc)
 
-    return RunResult(report=report, workbook=workbook, email_preview=preview, email_sent=email_sent, workbook_uri=workbook_uri)
+    return RunResult(
+        report=report,
+        workbook=workbook,
+        email_preview=preview,
+        email_sent=email_sent,
+        workbook_uri=workbook_uri,
+        summary_sent=sent.get(EMAIL_SUMMARY, False),
+        summary_preview=report.extra.get("previews", {}).get(EMAIL_SUMMARY),
+    )

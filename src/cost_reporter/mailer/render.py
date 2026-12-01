@@ -19,8 +19,15 @@ def _e(value) -> str:
     return html.escape("" if value is None else str(value))
 
 
-def _management_table(report) -> str:
-    labels = [p.label for p in report.plan.periods]
+UP = "color: #C00000;"
+DOWN = "color: #2E7D32;"
+
+
+def _management_table(report, summary: bool = False) -> str:
+    from ..changes import highlight, management_columns, row_change
+
+    plan = report.plan
+    columns = management_columns(plan, summary)
     rows = report.management
     segments = []
     for row in rows:
@@ -33,8 +40,11 @@ def _management_table(report) -> str:
     parts = [f'<table style="border-collapse: collapse; {FONT}">']
     parts.append("<tr>")
     parts.append(f'<th style="{HEADER}">Portfolio</th><th style="{HEADER}">Service / Line Item</th>')
-    for label in labels:
-        parts.append(f'<th style="{HEADER}">Total Cost (&#8377;)<br>{_e(label)}</th>')
+    for column in columns:
+        if column.kind == "pct":
+            parts.append(f'<th style="{HEADER}">% change<br>vs {_e(change_previous_label(plan))}</th>')
+        else:
+            parts.append(f'<th style="{HEADER}">Total Cost (&#8377;)<br>{_e(column.label)}</th>')
     parts.append("</tr>")
     for segment in segments:
         for position, row in enumerate(segment):
@@ -45,10 +55,79 @@ def _management_table(report) -> str:
                 group_style = GRAND if row.kind == "grand" else "font-weight: bold; vertical-align: middle;"
                 parts.append(f'<td style="{CELL} {group_style}"{span}>{_e(row.group)}</td>')
             parts.append(f'<td style="{CELL} {style}">{_e(row.line)}</td>')
-            for label in labels:
-                parts.append(f'<td style="{NUMBER} {style}">{format_inr(row.values.get(label, 0.0))}</td>')
+            for column in columns:
+                if column.kind == "pct":
+                    text = row_change(row, plan)[3]
+                    direction = highlight(row, plan, report.config)
+                    colour = UP if direction == "up" else DOWN if direction == "down" else ""
+                    parts.append(f'<td style="{NUMBER} {style} {colour}">{_e(text)}</td>')
+                else:
+                    parts.append(f'<td style="{NUMBER} {style}">{format_inr(row.values.get(column.label, 0.0))}</td>')
             parts.append("</tr>")
     parts.append("</table>")
+    return "".join(parts)
+
+
+def change_previous_label(plan) -> str:
+    from ..changes import change_pair
+
+    return change_pair(plan)[1].label
+
+
+def _change_rows(frame: pd.DataFrame) -> list[list[str]]:
+    rows = []
+    for record in frame.to_dict("records"):
+        rows.append(
+            [
+                record["Owner"],
+                record["Service / Line Item"],
+                format_inr(record["Previous"]),
+                format_inr(record["Current"]),
+                format_inr(record["Change"]),
+                record["Change % text"],
+            ]
+        )
+    return rows
+
+
+def _biggest_changes_html(report) -> str:
+    result = report.extra.get("biggest_changes")
+    if result is None:
+        return ""
+    headers = ["Owner", "Service / Line Item", f"{_e(result.previous.label)} (&#8377;)", f"{_e(result.current.label)} (&#8377;)", "Change (&#8377;)", "Change %"]
+    parts = [f'<p style="{FONT} font-weight: bold;">Biggest changes, {_e(result.current.label)} vs {_e(result.previous.label)}</p>']
+    if result.minimum > 0:
+        parts.append(f'<p style="{FONT} color: #595959;">Lines where the current or previous cost is at least &#8377;{format_inr(result.minimum)}.</p>')
+    sections = (("Largest increases", result.increases), ("Largest decreases", result.decreases), ("New cost lines", result.new_lines))
+    shown = False
+    for title, frame in sections:
+        if frame.empty:
+            continue
+        shown = True
+        parts.append(f'<p style="{FONT}">{title}</p>')
+        parts.append(_simple_table(headers, _change_rows(frame), {2, 3, 4, 5}))
+    if not shown:
+        parts.append(f'<p style="{FONT}">No line changed.</p>')
+    return "".join(parts)
+
+
+def _anomalies_html(report) -> str:
+    from ..anomalies import email_items
+
+    frame = report.extra.get("anomalies")
+    if frame is None:
+        return ""
+    day = report.plan.report_day
+    parts = [f'<p style="{FONT} font-weight: bold;">Anomalies to question, {day:%d %b %Y}</p>']
+    if frame.empty:
+        parts.append(f'<p style="{FONT}">No anomalies detected.</p>')
+        return "".join(parts)
+    items = email_items(frame, report.config.changes.anomaly_email_max)
+    rows = [[r["Owner"], r["Service / Line Item"], format_inr(r["Report day"]), format_inr(r["Excess"]), r["Reason"]] for r in items.to_dict("records")]
+    parts.append(_simple_table(["Owner", "Service / Line Item", "Cost (&#8377;)", "Above usual (&#8377;)", "Why it is flagged"], rows, {2, 3}))
+    remaining = frame.groupby(["Owner", "Service / Line Item"]).ngroups - len(items)
+    if remaining > 0:
+        parts.append(f'<p style="{FONT} color: #595959;">{remaining} more on the Movers and Anomalies sheet.</p>')
     return "".join(parts)
 
 
@@ -75,31 +154,41 @@ def _headline_table(report) -> str:
     return "".join(parts)
 
 
+def _label_table(columns: list[str], rows: list[dict], cost_header: str) -> str:
+    parts = [f'<table style="border-collapse: collapse; {FONT}"><tr>']
+    parts.append("".join(f'<th style="{HEADER}">{cost_header if c == "Cost" else _e(c)}</th>' for c in columns))
+    parts.append("</tr>")
+    for row in rows:
+        parts.append("<tr>")
+        for column in columns:
+            style = NUMBER if column == "Cost" else CELL
+            parts.append(f'<td style="{style}">{_e(row[column])}</td>')
+        parts.append("</tr>")
+    parts.append("</table>")
+    return "".join(parts)
+
+
 def _new_labels_html(report) -> str:
-    from ..new_labels import email_rows
+    from ..new_labels import SHEET_NAME, email_missing_rows, email_rows
 
     checks = report.extra.get("new_labels") or []
     if not checks:
         return ""
-    parts = [f'<p style="{FONT} font-weight: bold;">New labels</p>']
-    columns = ["Label key", "Label value", "Portfolio", "Cost", "Seen earlier"]
+    parts = [f'<p style="{FONT} font-weight: bold;">Label changes</p>']
     for check in checks:
         parts.append(f'<p style="{FONT}">{_e(check.name)} check, {_e(check.headline)}</p>')
         rows = email_rows(check)
-        if not rows:
-            continue
-        parts.append(f'<table style="border-collapse: collapse; {FONT}"><tr>')
-        parts.append("".join(f'<th style="{HEADER}">{"Cost (&#8377;)" if c == "Cost" else _e(c)}</th>' for c in columns))
-        parts.append("</tr>")
-        for row in rows:
-            parts.append("<tr>")
-            for column in columns:
-                style = NUMBER if column == "Cost" else CELL
-                parts.append(f'<td style="{style}">{_e(row[column])}</td>')
-            parts.append("</tr>")
-        parts.append("</table>")
-        if check.count > len(rows):
-            parts.append(f'<p style="{FONT} color: #595959;">{check.count - len(rows)} more on the New Labels sheet.</p>')
+        if rows:
+            parts.append(f'<p style="{FONT}">New labels</p>')
+            parts.append(_label_table(["Label key", "Label value", "Portfolio", "Cost", "Seen earlier"], rows, "Cost (&#8377;)"))
+            if check.count > len(rows):
+                parts.append(f'<p style="{FONT} color: #595959;">{check.count - len(rows)} more on the {SHEET_NAME} sheet.</p>')
+        missing = email_missing_rows(check)
+        if missing:
+            parts.append(f'<p style="{FONT}">Missing labels (present in {_e(check.previous.label)}, not in {_e(check.current.label)})</p>')
+            parts.append(_label_table(["Label key", "Label value", "Portfolio", "Cost", "Key still used"], missing, "Cost before (&#8377;)"))
+            if check.missing_count > len(missing):
+                parts.append(f'<p style="{FONT} color: #595959;">{check.missing_count - len(missing)} more on the {SHEET_NAME} sheet.</p>')
     return "".join(parts)
 
 
@@ -240,6 +329,8 @@ def render_email(report, attachment: tuple[bool, str] | None = None) -> tuple[st
         f"<p></p>"
         f"{_management_table(report)}"
         f"{footnote}"
+        f"{_biggest_changes_html(report)}"
+        f"{_anomalies_html(report)}"
         f"{_tokens_html(report)}"
         f"{_gsu_html(report)}"
         f"{_new_labels_html(report)}"
@@ -254,10 +345,21 @@ def render_email(report, attachment: tuple[bool, str] | None = None) -> tuple[st
     for record in report.headline.to_dict("records"):
         lines.append(f"{record['Period']}: INR {format_inr(record['Amount'])}")
     lines.append("")
-    labels = [p.label for p in report.plan.periods]
-    for row in report.management:
-        values = " | ".join(format_inr(row.values.get(label, 0.0)) for label in labels)
-        lines.append(f"{row.group} | {row.line} | {values}")
+    lines.extend(_management_text(report))
+    biggest = report.extra.get("biggest_changes")
+    if biggest is not None and not biggest.increases.empty:
+        lines.append("")
+        lines.append(f"Largest increases, {biggest.current.label} vs {biggest.previous.label}:")
+        for record in biggest.increases.to_dict("records"):
+            lines.append(f"- {record['Owner']} | {record['Service / Line Item']} | {format_inr(record['Previous'])} to {format_inr(record['Current'])} ({record['Change % text']})")
+    anomaly_frame = report.extra.get("anomalies")
+    if anomaly_frame is not None and not anomaly_frame.empty:
+        from ..anomalies import email_items
+
+        lines.append("")
+        lines.append("Anomalies to question:")
+        for record in email_items(anomaly_frame, report.config.changes.anomaly_email_max).to_dict("records"):
+            lines.append(f"- {record['Owner']} | {record['Service / Line Item']} | {record['Reason']}")
     result = report.extra.get("gsu")
     if _gsu_in_email(report) and result.available:
         lines.append("")
@@ -266,12 +368,79 @@ def render_email(report, attachment: tuple[bool, str] | None = None) -> tuple[st
     checks = report.extra.get("new_labels") or []
     if checks:
         lines.append("")
-        lines.append("New labels:")
+        lines.append("Label changes:")
         lines.extend(f"- {check.name} check, {check.headline}" for check in checks)
     lines.append("")
     lines.append("Points to review:")
     lines.extend(f"- {flag}" for flag in flags or ["No data-quality issues detected."])
     return report.subject, body, "\n".join(lines)
+
+
+def _management_text(report, summary: bool = False) -> list[str]:
+    from ..changes import management_columns, row_change
+
+    plan = report.plan
+    columns = management_columns(plan, summary)
+    header = ["Portfolio", "Service / Line Item"] + [c.header for c in columns]
+    lines = [" | ".join(header)]
+    for row in report.management:
+        cells = [row.group, row.line]
+        for column in columns:
+            if column.kind == "pct":
+                cells.append(row_change(row, plan)[3])
+            else:
+                cells.append(format_inr(row.values.get(column.label, 0.0)))
+        lines.append(" | ".join(cells))
+    return lines
+
+
+def summary_subject(report) -> str:
+    from ..changes import change_pair
+
+    plan = report.plan
+    email = report.config.email
+    current = change_pair(plan)[0]
+    if plan.report_type == "monthly":
+        subject = f"{email.summary_monthly_subject} | {current.label}"
+    else:
+        label = current.label[len("Week "):] if current.label.startswith("Week ") else current.label
+        subject = f"{email.summary_weekly_subject} | {label}"
+    if report.provisional:
+        subject += " | Provisional"
+    return subject
+
+
+def render_summary_email(report) -> tuple[str, str, str]:
+    from ..changes import change_pair
+
+    plan = report.plan
+    config = report.config
+    current = change_pair(plan)[0]
+    total = report.grand_totals.get(current.label, 0.0)
+    if plan.report_type == "monthly":
+        sentence = f"The total GCP cost for {current.label} is INR {format_inr(total)}."
+        html_sentence = f"The total GCP cost for {_e(current.label)} is &#8377;{format_inr(total)}."
+    else:
+        label = current.label[len("Week "):] if current.label.startswith("Week ") else current.label
+        sentence = f"The total GCP cost for the week {label} is INR {format_inr(total)}."
+        html_sentence = f"The total GCP cost for the week {_e(label)} is &#8377;{format_inr(total)}."
+    footnote = ""
+    if config.email.summary_include_footnote and config.management_footnote:
+        footnote = f'<p style="{FONT}">{_e(config.management_footnote)}</p>'
+    body = (
+        f'<html><body style="{FONT}">'
+        f"<p>Hello,</p>"
+        f"<p>{html_sentence}</p>"
+        f"{_management_table(report, summary=True)}"
+        f"{footnote}"
+        f'<p style="{FONT} color: #595959;">This report was generated automatically.</p>'
+        f"</body></html>"
+    )
+    lines = ["Hello,", "", sentence, ""]
+    lines.extend(_management_text(report, summary=True))
+    if footnote:
+        lines.extend(["", config.management_footnote])
+    return summary_subject(report), body, "\n".join(lines)
 
 
 def render_failure(prefix: str, run_date: date, error: str) -> tuple[str, str, str]:
