@@ -160,3 +160,14 @@ SELECT
 FROM base
 GROUP BY service
 ORDER BY ABS(total_difference) DESC
+
+
+
+SELECT
+  IFNULL(service.description, '') AS service,
+  MIN(DATE(usage_start_time, 'Asia/Kolkata')) AS earliest_usage_day,
+  ROUND(SUM(IFNULL(cost, 0) + IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)), 2) AS subtotal
+FROM `il-gcp-prj-billing-center.billing_export.gcp_billing_export_resource_v1_011FE4_6CB7DB_CC1D46`
+WHERE invoice.month = '202611'
+GROUP BY service
+ORDER BY subtotal DESC
