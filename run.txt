@@ -171,3 +171,82 @@ FROM `il-gcp-prj-billing-center.billing_export.gcp_billing_export_resource_v1_01
 WHERE invoice.month = '202611'
 GROUP BY service
 ORDER BY subtotal DESC
+
+
+
+
+
+
+
+
+
+
+WITH base AS (
+  SELECT
+    usage_start_time,
+    invoice.month AS invoice_month,
+    IFNULL(cost_type, 'regular') AS cost_type,
+    IFNULL(cost_at_effective_price_default, IFNULL(cost, 0)) AS cost_eff
+  FROM `il-gcp-prj-billing-center.billing_export.gcp_billing_export_resource_v1_011FE4_6CB7DB_CC1D46`
+  WHERE _PARTITIONTIME >= TIMESTAMP('2026-10-20')
+    AND usage_start_time >= TIMESTAMP('2026-10-20')
+    AND usage_start_time < TIMESTAMP('2026-12-05')
+),
+flags AS (
+  SELECT
+    *,
+    DATE(usage_start_time, 'Asia/Kolkata') BETWEEN '2026-11-01' AND '2026-11-30' AS in_ist_month,
+    usage_start_time >= TIMESTAMP('2026-11-01', 'America/Los_Angeles')
+      AND usage_start_time < TIMESTAMP('2026-12-01', 'America/Los_Angeles') AS in_pacific_month
+  FROM base
+)
+SELECT check_name, ROUND(amount, 2) AS amount
+FROM (
+  SELECT 1 AS n, 'A. Report: IST days 1-30 Nov' AS check_name,
+         SUM(IF(in_ist_month AND cost_type = 'regular', cost_eff, 0)) AS amount FROM flags
+  UNION ALL
+  SELECT 2, 'B. In IST November only (early hours of 1 Nov IST)',
+         SUM(IF(in_ist_month AND NOT in_pacific_month AND cost_type = 'regular', cost_eff, 0)) FROM flags
+  UNION ALL
+  SELECT 3, 'C. In Pacific November only (early hours of 1 Dec IST)',
+         SUM(IF(in_pacific_month AND NOT in_ist_month AND cost_type = 'regular', cost_eff, 0)) FROM flags
+  UNION ALL
+  SELECT 4, 'D. Pacific November by usage time (should equal A - B + C)',
+         SUM(IF(in_pacific_month AND cost_type = 'regular', cost_eff, 0)) FROM flags
+  UNION ALL
+  SELECT 5, 'E. Invoice month 202611, all rows (console with savings removed)',
+         SUM(IF(invoice_month = '202611', cost_eff, 0)) FROM flags
+  UNION ALL
+  SELECT 6, 'F. Part of E outside the Pacific usage window or not regular',
+         SUM(IF(invoice_month = '202611' AND (NOT in_pacific_month OR cost_type != 'regular'), cost_eff, 0)) FROM flags
+)
+ORDER BY n
+
+
+
+
+
+
+
+
+
+
+
+
+
+SELECT
+  FORMAT_TIMESTAMP('%d %b %H:%M', usage_start_time, 'Asia/Kolkata') AS hour_ist,
+  FORMAT_TIMESTAMP('%d %b %H:%M %Z', usage_start_time, 'America/Los_Angeles') AS hour_pacific,
+  DATE(usage_start_time, 'Asia/Kolkata') BETWEEN '2026-11-01' AND '2026-11-30' AS in_report,
+  usage_start_time >= TIMESTAMP('2026-11-01', 'America/Los_Angeles')
+    AND usage_start_time < TIMESTAMP('2026-12-01', 'America/Los_Angeles') AS in_console,
+  ROUND(SUM(IFNULL(cost_at_effective_price_default, IFNULL(cost, 0))), 2) AS cost
+FROM `il-gcp-prj-billing-center.billing_export.gcp_billing_export_resource_v1_011FE4_6CB7DB_CC1D46`
+WHERE _PARTITIONTIME >= TIMESTAMP('2026-10-25')
+  AND IFNULL(cost_type, 'regular') = 'regular'
+  AND (
+    (usage_start_time >= TIMESTAMP('2026-10-31 18:00:00') AND usage_start_time < TIMESTAMP('2026-11-01 08:00:00'))
+    OR (usage_start_time >= TIMESTAMP('2026-11-30 18:00:00') AND usage_start_time < TIMESTAMP('2026-12-01 09:00:00'))
+  )
+GROUP BY 1, 2, 3, 4, usage_start_time
+ORDER BY usage_start_time
