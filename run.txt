@@ -65,3 +65,70 @@ Fill in the owners in the draft file, including the logmon projects for Steve Ds
 ```
 
 Workbooks and email previews from steps 4 and 5 land in `output\`. If any command errors, send me the error text. Deployment comes after these all look right.
+
+
+
+
+I'll replace the Dockerfile with one that follows your organisation's pattern.
+
+The new [Dockerfile](gcp-cost-reporter/Dockerfile) follows the same pattern as `bill-ocr`, so your existing `Build_GCP.groovy` stage can build it unchanged. I couldn't build it here, because this machine can't reach your JFrog registry, so the first Jenkins run is the real test.
+
+```dockerfile
+FROM iljfrog.icicilombard.com/il-golden-docker-local/python:3.14.6
+
+WORKDIR /app
+
+ARG JFROG_USERNAME
+ARG JFROG_PASSWORD
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    CONFIG_DIR=/app/config \
+    OUTPUT_DIR=/tmp/output
+
+COPY requirements.txt pyproject.toml ./
+COPY src ./src
+
+RUN mkdir -p /root/.pip && \
+    echo "[global]" > /root/.pip/pip.conf && \
+    echo "index-url = https://${JFROG_USERNAME}:${JFROG_PASSWORD}@iljfrog.icicilombard.com/artifactory/api/pypi/il-central-python-virtual/simple" >> /root/.pip/pip.conf && \
+    pip install --no-cache-dir -r requirements.txt && \
+    pip install --no-cache-dir --no-deps . && \
+    rm -rf /root/.pip
+
+COPY config ./config
+
+RUN (groupadd --system appuser && useradd --system --gid appuser --create-home appuser) || \
+    (addgroup -S appuser && adduser -S -G appuser appuser)
+
+RUN mkdir -p /tmp/output && chown -R appuser:appuser /app /tmp/output
+
+USER appuser
+
+ENTRYPOINT ["python", "-m", "cost_reporter"]
+CMD ["run"]
+```
+
+**What matches `bill-ocr`**
+- The same golden base image (`python:3.14.6`). All 114 tests already pass on Python 3.14 locally.
+- The same JFrog build arguments. Your Jenkins stage already passes `JFROG_USERNAME` and `JFROG_PASSWORD`.
+- The same JFrog pip setup: `pip.conf` is written, packages are installed, and the file is removed in the same step.
+- The same non-root `appuser`.
+
+**What differs, and why**
+- **Two install commands in one step.** One installs the dependencies, the other installs the `cost_reporter` package itself. Both must run while `pip.conf` still exists, because the second one also downloads a build tool from JFrog.
+- **No `EXPOSE 8080`.** This is a Cloud Run Job, not a service, so nothing listens on a port.
+- **`ENTRYPOINT` plus `CMD ["run"]` instead of `python main.py`.** The scheduled run gets `run` by default. A manual execution can override it, for example `--args=send-test` or `--args=run,--no-email`.
+- **Only the needed files are copied** (`src`, `config`, `requirements.txt`, `pyproject.toml`), not `COPY . .`. I also updated [.dockerignore](gcp-cost-reporter/.dockerignore) so tests, tools, output and the handoff notes stay out of the image.
+- **`CONFIG_DIR` and `OUTPUT_DIR` are set in the image.** `/tmp/output` is created and owned by `appuser` so the job can write its workbooks. If you move the config to the bucket, override `CONFIG_DIR` on the job; the copy baked into the image is still there as a fallback.
+
+**Two things to check in Jenkins**
+1. **Deploy step.** `Build_GCP.groovy` only builds and pushes the image. The pipeline still needs a step that deploys it as a job (`gcloud run jobs deploy`), not as a service:
+```powershell
+gcloud run jobs deploy gcp-cost-reporter --image ${ARTIFACT_HOST}/${PROJECT_ID}/${ARTIFACT_REPO}/${IMAGE}:${BUILD_NUMBER} --region asia-south1 --project il-gcp-prj-aiagentspace-ss --service-account sa-gcp-cost-reporter@il-gcp-prj-aiagentspace-ss.iam.gserviceaccount.com --memory 2Gi --cpu 1 --task-timeout 1800s --max-retries 1 --set-env-vars CONFIG_DIR=/app/config,OUTPUT_DIR=/tmp/output,LOG_LEVEL=INFO
+```
+   If you move the config to the bucket, set `CONFIG_DIR=gs://il-gcp-gcs-cost-automation-center/config` here instead.
+2. **Your config goes into the repo the build uses.** The `config` folder is copied into the image, so Jenkins must see your real config: email settings, about 31 project owners, and the new `rules.yaml` and `output.gcs_uri` lines. Otherwise you get my repository defaults. Moving the config to the bucket avoids this too.
+
+**A note on the shared pattern.** Passing the JFrog password as a build argument is the same approach `bill-ocr` uses. Docker keeps build arguments in the image's build history, so anyone who can pull the image can read the password with `docker history`. Docker's build secrets (`--secret`) avoid that. This applies equally to `bill-ocr`, so it is worth raising with whoever owns the shared Jenkins stage rather than changing it for this application alone.

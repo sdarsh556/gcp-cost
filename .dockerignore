@@ -4,8 +4,15 @@ __pycache__
 *.pyc
 .pytest_cache
 *.egg-info
+build
+dist
 output
 tests
 deploy
+tools
 .git
 .env
+HANDOFF.md
+NEXT_PROMPT.md
+README.md
+Jenkinsfile
