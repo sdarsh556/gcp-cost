@@ -153,15 +153,27 @@ def _tokens_html(report) -> str:
     numeric = set(range(1, len(table.columns)))
     return (
         f'<p style="{FONT} font-weight: bold;">Billed tokens by owner</p>'
-        f'<p style="{FONT}">Pay-as-you-go tokens from billing, in millions. Tokens served by the GSUs are not billed per token and are shown in the GSU section.</p>'
+        f'<p style="{FONT}">Pay-as-you-go tokens from billing, in millions. Tokens served by the GSUs are not billed per token; see the GSU Economics sheet.</p>'
         + _simple_table(headers, rows, numeric)
     )
 
 
-def _gsu_html(report) -> str:
+def _gsu_in_email(report) -> bool:
+    return bool(report.config.email.include_gsu_section) and report.extra.get("gsu") is not None
+
+
+def _email_flags(report) -> list[str]:
     result = report.extra.get("gsu")
-    if result is None:
+    if result is None or _gsu_in_email(report):
+        return list(report.flags)
+    excluded = set(result.flags)
+    return [flag for flag in report.flags if flag not in excluded]
+
+
+def _gsu_html(report) -> str:
+    if not _gsu_in_email(report):
         return ""
+    result = report.extra.get("gsu")
     if not result.available:
         return f'<p style="{FONT} font-weight: bold;">GSU economics</p><p style="{FONT}">{_e(result.flags[0] if result.flags else "Not available.")}</p>'
     main = report.plan.main_period.label
@@ -216,7 +228,7 @@ def render_email(report, attachment: tuple[bool, str] | None = None) -> tuple[st
     config = report.config
     attachment_note = attachment[1] if attachment else "The attached workbook contains the full analysis."
     basis = f"Usage cost in INR on {config.timezone} days, before credits; tax and adjustments excluded."
-    flags = report.flags
+    flags = _email_flags(report)
     flag_html = "".join(f"<li>{_e(flag)}</li>" for flag in flags) or "<li>No data-quality issues detected.</li>"
     footnote = f'<p style="{FONT}">{_e(config.management_footnote)}</p>' if config.management_footnote else ""
     status = report.completeness.get("status", "Not checked") if report.completeness else "Not checked"
@@ -247,7 +259,7 @@ def render_email(report, attachment: tuple[bool, str] | None = None) -> tuple[st
         values = " | ".join(format_inr(row.values.get(label, 0.0)) for label in labels)
         lines.append(f"{row.group} | {row.line} | {values}")
     result = report.extra.get("gsu")
-    if result is not None and result.available:
+    if _gsu_in_email(report) and result.available:
         lines.append("")
         lines.append(f"GSU economics, {report.plan.main_period.label}:")
         lines.extend(f"- {key}: {value}" for key, value in result.summary)

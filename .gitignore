@@ -8,3 +8,5 @@ build/
 dist/
 output/
 .env
+HANDOFF.md
+NEXT_PROMPT.md

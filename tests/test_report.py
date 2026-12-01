@@ -1,3 +1,4 @@
+import dataclasses
 from datetime import date
 
 import pytest
@@ -107,9 +108,18 @@ def test_email_render_and_message(config, tmp_path):
     assert subject == "GCP Cost Report | 21 Nov 2026 | Week 15-21 Nov 2026 | MTD 01-21 Nov 2026"
     assert "Grand Total" in html_body and "Grand Total" in text_body
     assert "New labels" in html_body and "Week check" in html_body and "Day check" in html_body
-    assert "Billed tokens by owner" in html_body and "GSU economics" in html_body
-    assert "Shared only: bypasses the GSUs" in html_body
-    assert "GSU economics" in text_body
+    assert "Billed tokens by owner" in html_body
+    assert "GSU economics" not in html_body and "GSU economics" not in text_body
+    assert "Shared only: bypasses the GSUs" not in html_body
+    for flag in report.extra["gsu"].flags:
+        assert flag not in html_body and flag not in text_body
+
+    report.config = dataclasses.replace(config, email=dataclasses.replace(config.email, include_gsu_section=True))
+    _, html_with_gsu, text_with_gsu = render_email(report)
+    assert "GSU economics" in html_with_gsu and "GSU economics" in text_with_gsu
+    assert "Shared only: bypasses the GSUs" in html_with_gsu
+    report.config = config
+
     assert all(ord(ch) < 0x2000 for ch in html_body + text_body)
     email = EmailConfig(smtp_host="smtp.example.internal", sender="reports@example.com", username="reports@example.com", to=["a@example.com"])
     message = build_message(email, subject, html_body, text_body, ["a@example.com"], ["b@example.com"], [workbook])

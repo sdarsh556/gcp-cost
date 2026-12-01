@@ -113,6 +113,7 @@ class EmailConfig:
     subject_prefix: str = "GCP Cost Report"
     attach_workbook: bool = True
     max_attachment_mb: float = 5.0
+    include_gsu_section: bool = False
     timeout_seconds: int = 60
 
     def missing_fields(self) -> list[str]:
@@ -153,6 +154,8 @@ class GsuConfig:
     headroom_tolerance_units: float = 0.0
     classification_min_tokens: float = 1_000_000.0
     shared_only_share: float = 0.8
+    confirmed_shared_margin: float = 0.05
+    confirmed_shared_min_share: float = 0.01
     fallback_gsus: float = 6.0
     fallback_tokens_per_second_per_gsu: float = 675.0
 

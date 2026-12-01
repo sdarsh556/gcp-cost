@@ -227,7 +227,8 @@ def _scenarios(m: pd.DataFrame, price: float, gsu_cost: float, max_gsus: int) ->
     gsu_minutes = float(m["gsu_limit"].sum())
     cost_per_gsu_minute = gsu_cost / gsu_minutes if gsu_minutes else 0.0
     minutes = len(m)
-    current = int(round(float(m["gsu_limit"].mean()))) if minutes else 0
+    average_gsus = float(m["gsu_limit"].mean()) if minutes else 0.0
+    current = int(round(average_gsus))
     top = max(max_gsus, current + 2)
 
     served = [0.0]
@@ -246,7 +247,7 @@ def _scenarios(m: pd.DataFrame, price: float, gsu_cost: float, max_gsus: int) ->
         rows.append(
             {
                 "GSUs": n,
-                "Current": "Yes" if n == current else "",
+                "Current": (f"Yes (actual average {average_gsus:.1f})" if abs(average_gsus - current) >= 0.05 else "Yes") if n == current else "",
                 "GSU cost": gsu_c,
                 "Served by GSU (units)": served[n],
                 "Utilisation": _ratio(served[n], n * float(per_gsu.sum())) if n else None,
@@ -395,7 +396,8 @@ def attribute_shared(minutes: pd.DataFrame, billing: pd.DataFrame, period: Perio
         team_hour[column] = team_hour[column].fillna(0.0)
     team_hour["headroom"] = team_hour["headroom"].fillna(False).astype(bool) & team_hour["monitored"]
 
-    team_hour["lower"] = np.where(team_hour["monitored"], (team_hour["units"] - team_hour["S"]).clip(lower=0.0), 0.0)
+    margin = 1.0 + gsu.confirmed_shared_margin
+    team_hour["lower"] = np.where(team_hour["monitored"], (team_hour["units"] - margin * team_hour["S"]).clip(lower=0.0), 0.0)
 
     headroom_shared = float(hourly.loc[hourly["headroom"], "Sh"].sum())
     headroom_team = team_hour[team_hour["headroom"]].groupby(keys)["units"].sum()
@@ -444,7 +446,7 @@ def attribute_shared(minutes: pd.DataFrame, billing: pd.DataFrame, period: Perio
         elif r["payg_tokens"] < gsu.classification_min_tokens:
             label = CLASS_LOW
             evidence = "Too little pay-as-you-go traffic in the GSU region to classify."
-        elif r["lower_tokens"] > 0:
+        elif r["lower_tokens"] > gsu.confirmed_shared_min_share * r["payg_tokens"]:
             if not has_reference:
                 label = CLASS_UNDETERMINED
                 evidence = "Sent more pay-as-you-go traffic in some hours than the total spillover, so part of it was shared. No idle hours in the period to estimate the rest."

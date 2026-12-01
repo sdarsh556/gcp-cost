@@ -299,7 +299,7 @@ def build_summary(
             [
                 {"Item": "Month-to-date", "Amount": mtd},
                 {"Item": "Average per day, last 7 days", "Amount": average},
-                {"Item": f"Remaining days in {plan.report_day:%B}", "Amount": float(remaining)},
+                {"Item": f"Projected cost of the remaining {remaining} day(s) of {plan.report_day:%B}", "Amount": average * remaining},
                 {"Item": f"Projected {plan.report_day:%B %Y} total", "Amount": mtd + average * remaining},
             ]
         )
@@ -870,8 +870,10 @@ def _label_quality(main: pd.DataFrame, included: pd.DataFrame, plan: ReportPlan,
         flags.append(f"Teams under more than one portfolio: {', '.join(multi_teams['Team'])}.")
 
     unmapped = included[(included["bucket"] == BUCKET_UNMAPPED)]
+    frame = pd.DataFrame()
     if len(unmapped):
         frame = period_table(unmapped.assign(Project=unmapped["project_id"].replace("", "(account level)")), ["Project"], list(plan.periods))
+    if len(frame):
         unassigned = set(config.unassigned_projects)
         frame.insert(
             1,
