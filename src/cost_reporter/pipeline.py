@@ -162,7 +162,7 @@ def collect_gsu(runner, config: AppConfig, plan: ReportPlan, monitoring=None) ->
         {
             "gsu_project": config.gsu.project,
             "genai_services": config.genai_services,
-            "sku_like": f"%{config.gsu.billing_sku_match.lower()}%",
+            "sku_like": "%gemini%",
         }
     )
     try:
@@ -440,6 +440,11 @@ def execute_run(
                 store.record_gsu_hours(run_id, run_date, gsu_result.hourly)
             except Exception as exc:
                 log.warning("Recording GSU history failed: %s", exc)
+        if gsu_result is not None and gsu_result.available and len(gsu_result.daily):
+            try:
+                store.record_gsu_daily(run_id, run_date, gsu_result.daily)
+            except Exception as exc:
+                log.warning("Recording GSU daily history failed: %s", exc)
 
     return RunResult(
         report=report,

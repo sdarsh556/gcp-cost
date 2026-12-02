@@ -1,0 +1,38 @@
+# Provisioned Throughput (GSU) orders, copied from the Vertex AI Provisioned Throughput orders page.
+# Update this file when you place, renew or cancel an order. Dates are the order's start and end
+# dates as shown on that page (Pacific time). An order counts from its start date up to the day
+# before its end date.
+#
+# Fields:
+#   order              order number
+#   model              Cloud Monitoring model id, for example gemini-3.5-flash or gemini-3.5-flash-lite
+#   region             for example asia-south1
+#   gsus               number of GSUs in the order
+#   term               for example 1 month, 3 months, 1 year
+#   start, end         YYYY-MM-DD
+#   price_per_gsu_day  optional, INR per GSU per day; used for the "other term" scenario columns
+
+orders:
+  - order: "1783937062939"
+    model: gemini-3.5-flash
+    region: asia-south1
+    gsus: 2
+    term: 3 months
+    start: 2026-07-20
+    end: 2026-10-20
+
+  - order: "1786022700560"
+    model: gemini-3.5-flash
+    region: asia-south1
+    gsus: 1
+    term: 3 months
+    start: 2026-08-07
+    end: 2026-11-07
+
+  - order: "1792058087844"
+    model: gemini-3.5-flash
+    region: asia-south1
+    gsus: 6
+    term: 3 months
+    start: 2026-10-26
+    end: 2027-01-26

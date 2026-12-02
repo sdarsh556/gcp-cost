@@ -6,6 +6,7 @@ import os
 import sys
 import traceback
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from .config import ConfigError, load_config
 from .periods import REPORT_TYPES
@@ -171,6 +172,19 @@ def _cmd_validate(config) -> int:
         status = "enabled" if config.email.enabled else "disabled"
         print(f"  Email:                    {status}, {recipients} recipient(s), settings from {config.email.source}")
     print(f"  Run history:              {config.history.dataset if config.history.enabled else 'disabled'}")
+    gsu = config.gsu
+    if gsu.enabled:
+        detection = "detected from Cloud Monitoring" if gsu.auto_detect else f"fixed to {gsu.model_id} in {gsu.location}"
+        print(f"  GSU models:               {detection}")
+        if config.gsu_orders_loaded:
+            today = datetime.now(ZoneInfo(config.schedule_timezone)).date()
+            active = [o for o in config.gsu_orders if o.active_on(today)]
+            described = "; ".join(f"{o.order}: {o.gsus:g} x {o.model} ({o.region}), {o.term or 'term not given'}, ends {o.end:%d %b %Y}" for o in active)
+            print(f"  GSU orders:               {len(config.gsu_orders)} in gsu_orders.yaml, {len(active)} active today")
+            if described:
+                print(f"                            {described}")
+        else:
+            print("  GSU orders:               gsu_orders.yaml not found (optional; terms and end dates will not be shown)")
     return 0
 
 

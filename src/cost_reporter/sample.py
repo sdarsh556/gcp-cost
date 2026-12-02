@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
@@ -17,7 +18,9 @@ FLASH_OUT = ("Vertex AI", "Gemini 3.5 Flash Regional Text Output - Predictions",
 FLASH_CACHED = ("Vertex AI", "Gemini 3.5 Flash Regional Text Input Caching", "requests", 0.0000025)
 PRO_IN = ("Vertex AI", "Gemini 3.5 Pro Text Input - Predictions", "requests", 0.0001)
 PRO_OUT = ("Vertex AI", "Gemini 3.5 Pro Text Output - Predictions", "requests", 0.0008)
-GSU_SKU = "Gemini 3.5 Flash Provisioned Throughput GSU 3 Month Commitment"
+LITE_IN_SKU = "Gemini 3.5 Flash Lite Regional Text Input - Predictions"
+LITE_OUT_SKU = "Gemini 3.5 Flash Lite Regional Text Output - Predictions"
+GSU_SKU = "Provisioned Throughput 3 month Non Global"
 PAYG_INPUT_PRICE = 0.000157
 PAYG_OUTPUT_PRICE = 0.000943
 SAMPLE_GSUS = 6
@@ -186,55 +189,128 @@ def _shared_demand(local_hour: int) -> float:
     return 60_000.0 if 9 <= local_hour <= 21 else 15_000.0
 
 
-class SampleMonitoringSource:
-    def __init__(self, config: AppConfig):
-        self.config = config
+@dataclass
+class SampleGsu:
+    model: str = "gemini-3.5-flash"
+    location: str = "asia-south1"
+    gsus: float = SAMPLE_GSUS
+    start: datetime | None = None
+    end: datetime | None = None
+    tps_per_gsu: float = SAMPLE_TPS_PER_GSU
+    changes: list = field(default_factory=list)
+    input_sku: str = FLASH_IN[1]
+    output_sku: str = FLASH_OUT[1]
+    input_price: float = PAYG_INPUT_PRICE
+    output_price: float = PAYG_OUTPUT_PRICE
 
-    def minutes(self, start: datetime, end: datetime) -> pd.DataFrame:
-        index = pd.date_range(pd.Timestamp(start), pd.Timestamp(end), freq="min", inclusive="left")
+    def active(self, index: pd.DatetimeIndex) -> np.ndarray:
+        mask = np.ones(len(index), dtype=bool)
+        if self.start is not None:
+            mask &= np.asarray(index >= pd.Timestamp(self.start))
+        if self.end is not None:
+            mask &= np.asarray(index < pd.Timestamp(self.end))
+        return mask
+
+    def count(self, index: pd.DatetimeIndex) -> np.ndarray:
+        values = np.full(len(index), float(self.gsus))
+        for moment, gsus in sorted(self.changes):
+            values[np.asarray(index >= pd.Timestamp(moment))] = float(gsus)
+        return values
+
+
+LITE = dict(model="gemini-3.5-flash-lite", input_sku=LITE_IN_SKU, output_sku=LITE_OUT_SKU, input_price=PAYG_INPUT_PRICE * 0.5, output_price=PAYG_OUTPUT_PRICE * 0.5)
+
+
+class SampleMonitoringSource:
+    def __init__(self, config: AppConfig, gsus: list[SampleGsu] | None = None):
+        self.config = config
+        self.gsus = gsus or [SampleGsu()]
+
+    def _base(self, index: pd.DatetimeIndex) -> tuple[np.ndarray, np.ndarray]:
         local = index.tz_convert(self.config.timezone)
         position = (index.asi8 // 60_000_000_000) % 1000
         wobble = 1.0 + 0.1 * np.sin(position / 37.0)
         demand = np.array([_eligible_demand(h) for h in local.hour]) * wobble
         shared = np.array([_shared_demand(h) for h in local.hour]) * wobble
-        capacity = SAMPLE_GSUS * SAMPLE_TPS_PER_GSU * 60.0
-        dedicated = np.minimum(demand, capacity)
-        return pd.DataFrame({"minute": index, "dedicated": dedicated, "spillover": demand - dedicated, "shared": shared})
+        return demand, shared
+
+    def minutes(self, start: datetime, end: datetime) -> pd.DataFrame:
+        index = pd.date_range(pd.Timestamp(start), pd.Timestamp(end), freq="min", inclusive="left")
+        demand, shared = self._base(index)
+        taken = np.zeros(len(index), dtype=bool)
+        frames = []
+        for spec in self.gsus:
+            active = spec.active(index)
+            mine = active & ~taken
+            taken |= mine
+            count = spec.count(index)
+            capacity = np.where(active, count, 0.0) * spec.tps_per_gsu * 60.0
+            own_demand = np.where(mine, demand, 0.0)
+            dedicated = np.minimum(own_demand, capacity)
+            frames.append(
+                pd.DataFrame(
+                    {
+                        "minute": index,
+                        "model": spec.model,
+                        "location": spec.location,
+                        "dedicated": dedicated,
+                        "spillover": own_demand - dedicated,
+                        "shared": np.where(mine, shared, 0.0),
+                        "gsu_limit": np.where(active, count, 0.0),
+                        "tps_per_gsu": spec.tps_per_gsu,
+                    }
+                )
+            )
+        return pd.concat(frames, ignore_index=True)
 
     def fetch(self, start: datetime, end: datetime):
         from .gsu import GsuMonitoring
 
         minutes = self.minutes(start, end)
-        hours = pd.date_range(pd.Timestamp(start), pd.Timestamp(end), freq="h", inclusive="left")
-        limits = pd.DataFrame({"hour": hours, "token_limit": SAMPLE_GSUS * SAMPLE_TPS_PER_GSU, "gsu_limit": float(SAMPLE_GSUS)})
-        hourly = minutes.assign(hour=minutes["minute"].dt.floor("h")).groupby("hour")[["dedicated", "spillover", "shared"]].sum()
+        minutes["hour"] = minutes["minute"].dt.floor("h")
+        active = minutes[minutes["gsu_limit"] > 0]
+        limits = active.groupby(["hour", "model", "location"], as_index=False).agg(gsu_limit=("gsu_limit", "max"), tps=("tps_per_gsu", "max"))
+        limits["token_limit"] = limits["gsu_limit"] * limits["tps"]
+        limits = limits[["hour", "model", "location", "token_limit", "gsu_limit"]]
+        hourly = minutes.groupby(["hour", "model", "location"])[["dedicated", "spillover", "shared"]].sum()
         records = []
-        for hour, row in hourly.iterrows():
+        for (hour, model, location), row in hourly.iterrows():
             for request_type in ("dedicated", "spillover", "shared"):
-                records.append({"hour": hour, "request_type": request_type, "type": "input", "tokens": row[request_type] * 0.4})
-                records.append({"hour": hour, "request_type": request_type, "type": "output", "tokens": row[request_type] * 0.1})
-        return GsuMonitoring(minutes=minutes, limits=limits, tokens=pd.DataFrame(records))
+                if row[request_type] <= 0:
+                    continue
+                base = {"hour": hour, "model": model, "location": location, "request_type": request_type}
+                records.append({**base, "type": "input", "tokens": row[request_type] * 0.4})
+                records.append({**base, "type": "output", "tokens": row[request_type] * 0.1})
+        pairs = [(spec.model, spec.location) for spec in self.gsus]
+        return GsuMonitoring(
+            minutes=minutes[["minute", "model", "location", "dedicated", "spillover", "shared"]],
+            limits=limits,
+            tokens=pd.DataFrame(records, columns=["hour", "model", "location", "request_type", "type", "tokens"]),
+            characters=None,
+            pairs=pairs,
+        )
 
 
 class SampleRunner:
-    def __init__(self, config: AppConfig, start: date, end: date, seed: int = 7):
+    def __init__(self, config: AppConfig, start: date, end: date, seed: int = 7, gsus: list[SampleGsu] | None = None):
         self.config = config
         self.raw = generate_sample_raw(start, end, seed)
         self.client = None
-        self.monitoring = SampleMonitoringSource(config)
+        self.monitoring = SampleMonitoringSource(config, gsus)
 
     def _hourly_model_usage(self, params: dict) -> pd.DataFrame:
         from .gsu import hour_window
 
         start, end = hour_window(self.config.timezone, params["start_date"], params["end_date"])
         minutes = self.monitoring.minutes(start, end)
-        hourly = minutes.assign(hour=minutes["minute"].dt.floor("h")).groupby("hour")[["spillover", "shared"]].sum()
+        hourly = minutes.assign(hour=minutes["minute"].dt.floor("h")).groupby(["hour", "model"])[["spillover", "shared"]].sum()
+        specs = {spec.model: spec for spec in self.monitoring.gsus}
         rows = []
 
-        def add(hour, labels, units, region="asia-south1"):
+        def add(hour, labels, units, spec, region="asia-south1"):
             if units <= 0:
                 return
-            for sku, tokens, price in ((FLASH_IN[1], units * 0.4, PAYG_INPUT_PRICE), (FLASH_OUT[1], units * 0.1, PAYG_OUTPUT_PRICE)):
+            for sku, tokens, price in ((spec.input_sku, units * 0.4, spec.input_price), (spec.output_sku, units * 0.1, spec.output_price)):
                 cost = tokens * price
                 rows.append(
                     {
@@ -252,29 +328,33 @@ class SampleRunner:
                     }
                 )
 
-        for hour, row in hourly.iterrows():
+        flash = specs.get("gemini-3.5-flash") or SampleGsu()
+        for (hour, model), row in hourly.iterrows():
+            spec = specs[model]
             for labels, share in SPILLOVER_TEAMS:
-                add(hour, labels, row["spillover"] * share)
+                add(hour, labels, row["spillover"] * share, spec)
             for labels, share in SHARED_TEAMS:
-                add(hour, labels, row["shared"] * share)
+                add(hour, labels, row["shared"] * share, spec)
+        for hour in sorted(hourly.index.get_level_values(0).unique()):
             local_hour = hour.tz_convert(self.config.timezone).hour
             if 9 <= local_hour <= 21:
-                add(hour, OUTSIDE_TEAM, 400_000.0, region="asia-southeast1")
-            rows.append(
-                {
-                    "usage_hour": hour,
-                    "region": "asia-south1",
-                    "sku_id": _sku_id("Gemini 3.5 Flash Lite Regional Text Input - Predictions"),
-                    "sku": "Gemini 3.5 Flash Lite Regional Text Input - Predictions",
-                    "usage_unit": "requests",
-                    "pricing_unit": "count",
-                    "labels_json": _labels(SACHIN),
-                    "usage_amount": 1000.0,
-                    "cost": 0.01,
-                    "cost_eff_default": 0.01,
-                    "cost_at_list": 0.01,
-                }
-            )
+                add(hour, OUTSIDE_TEAM, 400_000.0, flash, region="asia-southeast1")
+            if "gemini-3.5-flash-lite" not in specs:
+                rows.append(
+                    {
+                        "usage_hour": hour,
+                        "region": "asia-south1",
+                        "sku_id": _sku_id(LITE_IN_SKU),
+                        "sku": LITE_IN_SKU,
+                        "usage_unit": "requests",
+                        "pricing_unit": "count",
+                        "labels_json": _labels(SACHIN),
+                        "usage_amount": 1000.0,
+                        "cost": 0.01,
+                        "cost_eff_default": 0.01,
+                        "cost_at_list": 0.01,
+                    }
+                )
         return pd.DataFrame(rows)
 
     def _window(self, params: dict) -> pd.DataFrame:

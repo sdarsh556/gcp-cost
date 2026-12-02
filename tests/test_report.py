@@ -24,6 +24,7 @@ EXPECTED_SHEETS = [
     "GenAI Usage",
     "Token Analysis",
     "GSU Economics",
+    "GSU Orders and Changes",
     "Independent Labels",
     "Daily Trend",
     "Movers and Anomalies",

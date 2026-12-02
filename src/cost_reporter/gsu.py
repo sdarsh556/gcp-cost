@@ -9,8 +9,8 @@ import numpy as np
 import pandas as pd
 
 from .attribute import BUCKET_CENTRAL
-from .config import AppConfig
-from .genai import classify_token_type, is_cache_storage, token_category
+from .config import AppConfig, GsuOrder
+from .genai import classify_token_type, is_cache_storage, parse_model, token_category
 from .model import Block, Sheet
 from .normalize import LabelNormalizer
 from .periods import Period, ReportPlan
@@ -19,6 +19,11 @@ from .text import format_inr
 FULL_UTILISATION = 0.98
 NOT_SET = "(not set)"
 NO_PORTFOLIO = "No Portfolio"
+STABLE_TOLERANCE = 0.05
+MIN_OBSERVED_HOURS = 20
+CALIBRATION_MIN_TOKENS = 1_000_000.0
+FIT_MIN_HOURS = 24
+FIT_MIN_R2 = 0.9
 
 CLASS_OUTSIDE = "Outside GSU region"
 CLASS_LOW = "Low volume"
@@ -27,12 +32,39 @@ CLASS_MIXED = "Shared and spillover"
 CLASS_SPILLOVER = "Consistent with spillover: uses the GSUs"
 CLASS_UNDETERMINED = "Shared confirmed, split unknown"
 
+WEIGHTS_CONFIGURED = "configured gsu.token_weights"
+WEIGHTS_CHARACTERS = "Cloud Monitoring character_count by token type"
+WEIGHTS_FITTED = "fitted from Cloud Monitoring throughput and token counts"
+
+MINUTE_COLUMNS = ["minute", "model", "location", "dedicated", "spillover", "shared"]
+LIMIT_COLUMNS = ["hour", "model", "location", "token_limit", "gsu_limit"]
+TOKEN_COLUMNS = ["hour", "model", "location", "request_type", "type", "tokens"]
+CHARACTER_COLUMNS = ["hour", "model", "location", "request_type", "type", "characters"]
+
+DAILY_STORE_COLUMNS = [
+    "usage_date",
+    "model",
+    "location",
+    "gsus",
+    "capacity_units",
+    "dedicated_units",
+    "spillover_units",
+    "shared_units",
+    "gsu_cost",
+    "payg_cost",
+    "tokens",
+    "term",
+]
+
 
 @dataclass
 class GsuMonitoring:
     minutes: pd.DataFrame
     limits: pd.DataFrame
     tokens: pd.DataFrame
+    characters: pd.DataFrame | None = None
+    pairs: list[tuple[str, str]] | None = None
+    fallback: bool = False
 
 
 @dataclass
@@ -53,6 +85,112 @@ class GsuResult:
     teams: pd.DataFrame = field(default_factory=pd.DataFrame)
     hourly: pd.DataFrame = field(default_factory=pd.DataFrame)
     available: bool = False
+    sheets: list[Sheet] = field(default_factory=list)
+    daily: pd.DataFrame = field(default_factory=pd.DataFrame)
+    models: list[str] = field(default_factory=list)
+    changes: list[dict] = field(default_factory=list)
+    weights: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        if not self.sheets:
+            self.sheets = [self.sheet]
+
+
+@dataclass
+class PairSection:
+    model: str
+    location: str
+    blocks: list[Block]
+    flags: list[str]
+    summary: list[tuple[str, str]]
+    actuals: pd.DataFrame
+    scenarios: pd.DataFrame
+    teams: pd.DataFrame
+    hourly: pd.DataFrame
+    daily: pd.DataFrame
+    minutes: pd.DataFrame
+    price: float
+    cost_daily: pd.DataFrame
+    weights: dict
+    weight_source: str
+    term: str
+    commitment_end: date | None
+
+
+def model_key(text: str | None) -> str:
+    value = str(text or "").strip().lower()
+    value = re.sub(r"[\s_]+", "-", value)
+    value = re.sub(r"-+", "-", value).strip("-")
+    value = re.sub(r"-(preview|exp|experimental)(-.*)?$", "", value)
+    value = re.sub(r"-(\d{3}|latest)$", "", value)
+    return value
+
+
+def billing_model_key(sku: str) -> str:
+    name = parse_model(sku)
+    return model_key(name) if name else ""
+
+
+def pair_billing_key(model: str, config: AppConfig) -> str:
+    return model_key(config.gsu.model_aliases.get(model, model))
+
+
+_TERM = re.compile(r"(\d+)\s*-?\s*(years?|yrs?|months?|mos?|weeks?|days?)\b", re.IGNORECASE)
+
+
+def parse_term(sku: str | None) -> str:
+    match = _TERM.search(str(sku or ""))
+    if not match:
+        return ""
+    count = int(match.group(1))
+    unit = match.group(2).lower()
+    if unit.startswith("y"):
+        word = "year"
+    elif unit.startswith("mo"):
+        word = "month"
+    elif unit.startswith("w"):
+        word = "week"
+    else:
+        word = "day"
+    return f"{count} {word}{'s' if count != 1 else ''}"
+
+
+def normal_term(term: str | None) -> str:
+    text = str(term or "").strip()
+    return parse_term(text) or text
+
+
+def orders_for(config: AppConfig, model: str, location: str) -> list[GsuOrder]:
+    key = pair_billing_key(model, config)
+    return [
+        order
+        for order in config.gsu_orders
+        if pair_billing_key(order.model, config) == key and order.region.strip().lower() == location.strip().lower()
+    ]
+
+
+def ordered_gsus(orders: list[GsuOrder], day: date) -> float:
+    return float(sum(order.gsus for order in orders if order.active_on(day)))
+
+
+def detect_pairs(limits: pd.DataFrame | None, config: AppConfig, start: date, end: date) -> list[tuple[str, str]]:
+    gsu = config.gsu
+    if not gsu.auto_detect:
+        return [(gsu.model_id, gsu.location)]
+    found: dict[tuple[str, str], pd.Timestamp] = {}
+    if limits is not None and len(limits) and "model" in limits.columns:
+        positive = limits[pd.to_numeric(limits["gsu_limit"], errors="coerce").fillna(0) > 0]
+        for (model, location), group in positive.groupby(["model", "location"]):
+            found[(str(model), str(location))] = pd.to_datetime(group["hour"], utc=True).min()
+    day = start
+    while day <= end:
+        for order in config.gsu_orders:
+            if order.active_on(day):
+                pair = (order.model, order.region)
+                if not any(pair_billing_key(m, config) == pair_billing_key(order.model, config) and l.lower() == order.region.lower() for m, l in found):
+                    found[pair] = pd.Timestamp(datetime(day.year, day.month, day.day, tzinfo=timezone.utc))
+        day += timedelta(days=1)
+    return [pair for pair, _ in sorted(found.items(), key=lambda item: (item[1], item[0]))]
 
 
 def hour_window(tz: str, start: date, end: date) -> tuple[datetime, datetime]:
@@ -78,10 +216,47 @@ def _in(frame: pd.DataFrame, period: Period) -> pd.DataFrame:
     return frame[(frame["usage_date"] >= pd.Timestamp(period.start)) & (frame["usage_date"] <= pd.Timestamp(period.end))]
 
 
-def prepare_minutes(monitoring: GsuMonitoring, config: AppConfig, start: datetime, end: datetime) -> tuple[pd.DataFrame, float]:
+def _select(frame: pd.DataFrame | None, model: str, location: str, config: AppConfig) -> pd.DataFrame:
+    if frame is None:
+        return pd.DataFrame()
+    if frame.empty:
+        return frame
+    if "model" not in frame.columns:
+        if model == config.gsu.model_id and location == config.gsu.location:
+            return frame
+        return frame.iloc[0:0]
+    return frame[(frame["model"].astype(str) == model) & (frame["location"].astype(str) == location)]
+
+
+def monitoring_category(type_value: str) -> str:
+    text = str(type_value or "").lower()
+    if not text:
+        return ""
+    if "cach" in text:
+        return "cached_input"
+    if "thought" in text or "thinking" in text or "reason" in text:
+        return "thinking"
+    if "output" in text or "response" in text or "candidate" in text:
+        return "output"
+    if "input" in text or "prompt" in text:
+        return "input"
+    return ""
+
+
+def prepare_minutes(
+    monitoring: GsuMonitoring,
+    config: AppConfig,
+    start: datetime,
+    end: datetime,
+    model: str | None = None,
+    location: str | None = None,
+    use_fallback: bool = True,
+) -> tuple[pd.DataFrame, float]:
     gsu = config.gsu
+    model = model or gsu.model_id
+    location = location or gsu.location
     index = pd.date_range(pd.Timestamp(start), pd.Timestamp(end), freq="min", inclusive="left")
-    minutes = monitoring.minutes.copy() if monitoring.minutes is not None else pd.DataFrame(columns=["minute", "dedicated", "spillover", "shared"])
+    minutes = _select(monitoring.minutes, model, location, config).copy()
     for column in ("dedicated", "spillover", "shared"):
         if column not in minutes.columns:
             minutes[column] = 0.0
@@ -95,34 +270,65 @@ def prepare_minutes(monitoring: GsuMonitoring, config: AppConfig, start: datetim
     frame = frame.reset_index()
     frame["hour"] = frame["minute"].dt.floor("h")
 
-    limits = monitoring.limits.copy() if monitoring.limits is not None else pd.DataFrame(columns=["hour", "token_limit", "gsu_limit"])
-    hours_expected = max(1, int((end - start).total_seconds() // 3600))
+    hours = pd.date_range(pd.Timestamp(start), pd.Timestamp(end), freq="h", inclusive="left")
+    limits = _select(monitoring.limits, model, location, config).copy()
     if len(limits):
         limits["hour"] = pd.to_datetime(limits["hour"], utc=True).dt.floor("h")
-        limits = limits.groupby("hour")[["token_limit", "gsu_limit"]].max()
-        coverage = min(1.0, len(limits.index.intersection(frame["hour"].unique())) / hours_expected)
-        frame = frame.merge(limits, left_on="hour", right_index=True, how="left")
-        frame[["token_limit", "gsu_limit"]] = frame[["token_limit", "gsu_limit"]].ffill().bfill()
+        for column in ("token_limit", "gsu_limit"):
+            if column not in limits.columns:
+                limits[column] = np.nan
+            limits[column] = pd.to_numeric(limits[column], errors="coerce")
+        observed = limits.groupby("hour")[["token_limit", "gsu_limit"]].max()
     else:
-        coverage = 0.0
-        frame["token_limit"] = np.nan
-        frame["gsu_limit"] = np.nan
-    frame["gsu_limit"] = frame["gsu_limit"].fillna(gsu.fallback_gsus)
-    frame["token_limit"] = frame["token_limit"].fillna(frame["gsu_limit"] * gsu.fallback_tokens_per_second_per_gsu)
+        observed = pd.DataFrame(columns=["token_limit", "gsu_limit"], dtype=float)
+    hourly = observed.reindex(hours)
+    has_obs = hourly["gsu_limit"].notna()
+    coverage = float(has_obs.sum()) / max(1, len(hours))
+
+    hourly_dedicated = frame.groupby("hour")["dedicated"].sum().reindex(hours, fill_value=0.0)
+    pair_orders = orders_for(config, model, location) if config.gsu_orders_loaded else []
+    raw_gsu = hourly["gsu_limit"]
+    if pair_orders:
+        days = _local_date(pd.Series(hours, index=hours), config.timezone)
+        from_orders = pd.Series([ordered_gsus(pair_orders, d.date()) for d in days], index=hours)
+        filled = raw_gsu.fillna(from_orders)
+    elif has_obs.any():
+        filled = raw_gsu.ffill(limit=6).bfill(limit=6).fillna(0.0)
+        carried = raw_gsu.ffill().bfill()
+        filled = filled.where(~((filled <= 0) & (hourly_dedicated > 0)), carried)
+    elif use_fallback:
+        filled = pd.Series(float(gsu.fallback_gsus), index=hours)
+    else:
+        filled = pd.Series(0.0, index=hours)
+    filled = filled.fillna(0.0).astype(float)
+
+    ratio = hourly["token_limit"] / hourly["gsu_limit"].where(hourly["gsu_limit"] > 0)
+    ratio = ratio.replace([np.inf, -np.inf], np.nan).dropna()
+    per_gsu_tps = float(ratio.median()) if len(ratio) else float(gsu.fallback_tokens_per_second_per_gsu)
+    token_limit = hourly["token_limit"].where(hourly["token_limit"].notna() & has_obs, filled * per_gsu_tps)
+    token_limit = token_limit.where(filled > 0, 0.0).fillna(0.0)
+
+    limits_frame = pd.DataFrame({"gsu_limit": filled, "token_limit": token_limit, "gsu_observed": has_obs}, index=hours)
+    frame = frame.merge(limits_frame, left_on="hour", right_index=True, how="left")
+    frame["gsu_observed"] = frame["gsu_observed"].fillna(False).astype(bool)
+    frame[["gsu_limit", "token_limit"]] = frame[["gsu_limit", "token_limit"]].fillna(0.0)
     frame["capacity"] = frame["token_limit"] * 60.0
-    per_gsu = np.where(frame["gsu_limit"] > 0, frame["token_limit"] / frame["gsu_limit"].where(frame["gsu_limit"] > 0, 1), gsu.fallback_tokens_per_second_per_gsu)
+    per_gsu = np.where(frame["gsu_limit"] > 0, frame["token_limit"] / frame["gsu_limit"].where(frame["gsu_limit"] > 0, 1), per_gsu_tps)
     frame["per_gsu_capacity"] = per_gsu * 60.0
     frame["idle"] = (frame["capacity"] - frame["dedicated"]).clip(lower=0.0)
     frame["avoidable_shared"] = np.minimum(frame["shared"], frame["idle"])
     frame["usage_date"] = _local_date(frame["hour"], config.timezone)
     frame["local_hour"] = frame["minute"].dt.tz_convert(config.schedule_timezone).dt.hour
+    frame["model"] = model
+    frame["location"] = location
     return frame, coverage
 
 
 def prepare_billing(raw: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
     columns = ["usage_hour", "region", "sku_id", "sku", "usage_unit", "pricing_unit", "labels_json", "usage_amount", "cost", "cost_eff_default", "cost_at_list"]
+    extra = ["usage_date", "tokens", "units_raw", "token_category", "in_region", "portfolio", "team", "amount", "model_key"]
     if raw is None or raw.empty:
-        return pd.DataFrame(columns=columns + ["usage_date", "tokens", "units_raw", "token_category", "in_region", "portfolio", "team", "amount"])
+        return pd.DataFrame(columns=columns + extra)
     df = raw.copy()
     for column in ("region", "sku_id", "sku", "usage_unit", "pricing_unit", "labels_json"):
         if column not in df.columns:
@@ -136,14 +342,12 @@ def prepare_billing(raw: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
     df["usage_hour"] = pd.to_datetime(df["usage_hour"], utc=True).dt.floor("h")
     df["usage_date"] = _local_date(df["usage_hour"], config.timezone)
     df["amount"] = df[config.measure_column]
-    exclude = config.gsu.billing_sku_exclude_regex
-    if exclude:
-        df = df[~df["sku"].str.contains(re.compile(exclude), na=False)]
     units = set(config.token_units)
     token_type = df["sku"].map(lambda s: classify_token_type(s) or "")
     unit_ok = df["usage_unit"].str.lower().isin(units) | df["pricing_unit"].str.lower().isin(units)
     storage = df["sku"].map(is_cache_storage)
     df = df[(token_type != "") & unit_ok & ~storage].copy()
+    df["model_key"] = df["sku"].map(billing_model_key)
     df["token_category"] = df["sku"].map(lambda s: token_category(classify_token_type(s)))
     df["tokens"] = df["usage_amount"]
     weights = config.gsu.token_weights
@@ -160,9 +364,74 @@ def prepare_billing(raw: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
     return df
 
 
+def billing_for_pair(billing: pd.DataFrame, model: str, location: str, weights: dict, config: AppConfig) -> pd.DataFrame:
+    if billing is None or billing.empty:
+        return billing
+    key = pair_billing_key(model, config)
+    subset = billing[billing["model_key"] == key].copy()
+    region = subset["region"].str.lower()
+    subset["in_region"] = (region == location.lower()) | (region == "")
+    subset["units_raw"] = subset["tokens"] * subset["token_category"].map(weights).fillna(1.0)
+    return subset
+
+
+def gsu_fee_daily(included: pd.DataFrame) -> pd.DataFrame:
+    columns = ["usage_date", "term", "amount", "gsu_days"]
+    if included is None or included.empty:
+        return pd.DataFrame(columns=columns)
+    rows = included[(included["bucket"] == BUCKET_CENTRAL) & (included["rule_id"] == "gsu")].copy()
+    if rows.empty:
+        return pd.DataFrame(columns=columns)
+    rows["term"] = rows["sku"].map(parse_term) if "sku" in rows.columns else ""
+    unit = rows["usage_unit"].astype(str).str.lower() if "usage_unit" in rows.columns else pd.Series("", index=rows.index)
+    usage = pd.to_numeric(rows["usage_amount"], errors="coerce").fillna(0.0) if "usage_amount" in rows.columns else 0.0
+    rows["gsu_days"] = np.where(unit.isin(["seconds", "second", "s"]), usage / 86400.0, np.nan)
+    return rows.groupby(["usage_date", "term"], as_index=False, dropna=False).agg(amount=("amount", "sum"), gsu_days=("gsu_days", "sum"))
+
+
 def gsu_cost_series(included: pd.DataFrame) -> pd.DataFrame:
-    rows = included[(included["bucket"] == BUCKET_CENTRAL) & (included["rule_id"] == "gsu")]
-    return rows.groupby("usage_date", as_index=False)["amount"].sum()
+    fees = gsu_fee_daily(included)
+    return fees.groupby("usage_date", as_index=False)["amount"].sum()
+
+
+def split_fee(
+    fees: pd.DataFrame,
+    pair_frames: dict[tuple[str, str], pd.DataFrame],
+    config: AppConfig,
+) -> tuple[dict[tuple[str, str], pd.DataFrame], list[str]]:
+    flags: list[str] = []
+    pairs = list(pair_frames)
+    result = {pair: pd.DataFrame(columns=["usage_date", "amount"]) for pair in pairs}
+    if fees is None or fees.empty or not pairs:
+        return result, flags
+    gsu_hours = pd.DataFrame(
+        {pair: frame.groupby("usage_date")["gsu_limit"].sum() / 60.0 for pair, frame in pair_frames.items()}
+    ).fillna(0.0)
+    daily_fee = fees.groupby("usage_date")["amount"].sum()
+    daily_fee.index = pd.to_datetime(daily_fee.index)
+    daily_fee = daily_fee[daily_fee.index.isin(gsu_hours.index)]
+    unassigned: list[date] = []
+    records: dict[tuple[str, str], list[dict]] = {pair: [] for pair in pairs}
+    for day, amount in daily_fee.items():
+        stamp = pd.Timestamp(day)
+        weights = gsu_hours.loc[stamp] if stamp in gsu_hours.index else pd.Series(0.0, index=pairs)
+        total = float(weights.sum())
+        if total <= 0:
+            if abs(amount) > 1e-6:
+                unassigned.append(stamp.date())
+            shares = {pair: 1.0 / len(pairs) for pair in pairs}
+        else:
+            shares = {pair: float(weights.get(pair, 0.0)) / total for pair in pairs}
+        for pair in pairs:
+            records[pair].append({"usage_date": stamp, "amount": float(amount) * shares[pair]})
+    for pair in pairs:
+        result[pair] = pd.DataFrame(records[pair], columns=["usage_date", "amount"])
+    if unassigned:
+        dates = ", ".join(f"{d:%d %b}" for d in unassigned[:5])
+        flags.append(
+            f"GSU fee was billed on {len(unassigned)} day(s) ({dates}) with no GSUs in Cloud Monitoring or gsu_orders.yaml; the fee was split equally across the GSU models."
+        )
+    return result, flags
 
 
 def _gsu_cost(cost_daily: pd.DataFrame, period: Period, minutes: pd.DataFrame, config: AppConfig) -> float:
@@ -176,10 +445,108 @@ def _gsu_cost(cost_daily: pd.DataFrame, period: Period, minutes: pd.DataFrame, c
 
 
 def _ratio(numerator: float, denominator: float) -> float | None:
+    if numerator is None or denominator is None:
+        return None
     return numerator / denominator if abs(denominator) > 1e-12 else None
 
 
-def _actuals_row(period: Period, minutes: pd.DataFrame, billing: pd.DataFrame, gsu_cost: float) -> dict:
+def _prepare_tokens(tokens: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
+    if tokens is None or tokens.empty:
+        return pd.DataFrame(columns=["hour", "request_type", "type", "tokens", "category", "usage_date"])
+    frame = tokens.copy()
+    frame["hour"] = pd.to_datetime(frame["hour"], utc=True)
+    frame["tokens"] = pd.to_numeric(frame["tokens"], errors="coerce").fillna(0.0)
+    frame["type"] = frame["type"].fillna("").astype(str) if "type" in frame.columns else ""
+    frame["request_type"] = frame["request_type"].fillna("").astype(str).str.lower() if "request_type" in frame.columns else ""
+    frame["category"] = frame["type"].map(monitoring_category)
+    frame["usage_date"] = _local_date(frame["hour"], config.timezone)
+    return frame
+
+
+def calibrate_weights(tokens: pd.DataFrame, characters: pd.DataFrame | None, minutes: pd.DataFrame, config: AppConfig) -> tuple[dict, str, list[str]]:
+    base = dict(config.gsu.token_weights)
+    notes: list[str] = []
+    if not config.gsu.auto_weights or tokens is None or tokens.empty:
+        return base, WEIGHTS_CONFIGURED, notes
+    categorised = tokens[tokens["category"] != ""]
+    if categorised.empty:
+        notes.append("Cloud Monitoring token types could not be mapped to input or output, so the configured weights were used.")
+        return base, WEIGHTS_CONFIGURED, notes
+
+    if characters is not None and len(characters) and "type" in characters.columns and characters["type"].fillna("").astype(str).str.len().gt(0).any():
+        chars = characters.copy()
+        chars["category"] = chars["type"].map(monitoring_category)
+        chars["characters"] = pd.to_numeric(chars["characters"], errors="coerce").fillna(0.0)
+        units = chars.groupby("category")["characters"].sum() / 4.0
+        counts = categorised.groupby("category")["tokens"].sum()
+        weights = dict(base)
+        used = []
+        for category in base:
+            tokens_total = float(counts.get(category, 0.0))
+            if tokens_total >= CALIBRATION_MIN_TOKENS and category in units.index:
+                weights[category] = float(units[category]) / tokens_total
+                used.append(category)
+        if used:
+            return weights, WEIGHTS_CHARACTERS, notes
+
+    pivot = categorised.pivot_table(index="hour", columns="category", values="tokens", aggfunc="sum", fill_value=0.0)
+    for category in base:
+        if category not in pivot.columns:
+            pivot[category] = 0.0
+    throughput = minutes.groupby("hour")[["dedicated", "spillover", "shared"]].sum().sum(axis=1)
+    joined = pivot.join(throughput.rename("units"), how="inner")
+    cached_ratio = base["cached_input"] / base["input"] if base["input"] else 0.0
+    thinking_ratio = base["thinking"] / base["output"] if base["output"] else 1.0
+    x_in = joined["input"] + joined["cached_input"] * cached_ratio
+    x_out = joined["output"] + joined["thinking"] * thinking_ratio
+    mask = (joined["units"] > 0) & ((x_in + x_out) > 0)
+    if int(mask.sum()) >= FIT_MIN_HOURS:
+        design = np.column_stack([x_in[mask].to_numpy(), x_out[mask].to_numpy()])
+        target = joined.loc[mask, "units"].to_numpy()
+        solution, _, rank, _ = np.linalg.lstsq(design, target, rcond=None)
+        a, b = float(solution[0]), float(solution[1])
+        fitted = design @ solution
+        total = float(((target - target.mean()) ** 2).sum())
+        r2 = 1.0 - float(((target - fitted) ** 2).sum()) / total if total > 0 else 0.0
+        if rank == 2 and a > 0 and b > 0 and r2 >= FIT_MIN_R2:
+            weights = {"input": a, "cached_input": a * cached_ratio, "output": b, "thinking": b * thinking_ratio}
+            notes.append(f"Fit over {int(mask.sum())} hours, R squared {r2:.3f}.")
+            return weights, WEIGHTS_FITTED, notes
+        if rank < 2:
+            notes.append("The input and output mix did not vary enough to fit separate weights, so the configured weights were used.")
+        else:
+            notes.append(f"The weight fit was not reliable (R squared {r2:.2f}), so the configured weights were used.")
+    return base, WEIGHTS_CONFIGURED, notes
+
+
+def _raw_token_value(tokens: pd.DataFrame, billing: pd.DataFrame, period: Period) -> float | None:
+    if tokens is None or tokens.empty or billing is None or billing.empty:
+        return None
+    t = _in(tokens, period)
+    b = _in(billing, period)
+    if t is None or t.empty or b is None or b.empty:
+        return None
+    b = b[b["in_region"]]
+    prices = b.groupby("token_category").agg(cost=("amount", "sum"), tokens=("tokens", "sum"))
+    prices = prices[prices["tokens"] > 0]
+    if prices.empty:
+        return None
+    price = prices["cost"] / prices["tokens"]
+    dedicated = t[(t["request_type"] == "dedicated") & (t["category"] != "")].groupby("category")["tokens"].sum()
+    if dedicated.empty:
+        return None
+    value = 0.0
+    for category, count in dedicated.items():
+        if category in price.index:
+            value += float(count) * float(price[category])
+        elif category == "thinking" and "output" in price.index:
+            value += float(count) * float(price["output"])
+        else:
+            return None
+    return value
+
+
+def _actuals_row(period: Period, minutes: pd.DataFrame, billing: pd.DataFrame, gsu_cost: float, tokens: pd.DataFrame | None = None) -> dict:
     m = _in(minutes, period)
     capacity = float(m["capacity"].sum())
     dedicated = float(m["dedicated"].sum())
@@ -187,13 +554,14 @@ def _actuals_row(period: Period, minutes: pd.DataFrame, billing: pd.DataFrame, g
     shared = float(m["shared"].sum())
     payg_units = spillover + shared
     region = _in(billing, period)
-    region = region[region["in_region"]] if len(region) else region
-    payg_cost = float(region["amount"].sum()) if len(region) else 0.0
+    region = region[region["in_region"]] if region is not None and len(region) else region
+    payg_cost = float(region["amount"].sum()) if region is not None and len(region) else 0.0
     price = _ratio(payg_cost, payg_units)
     value = dedicated * price if price is not None else None
     minutes_count = len(m)
-    full = int((m["dedicated"] >= FULL_UTILISATION * m["capacity"]).sum()) if minutes_count else 0
+    full = int(((m["dedicated"] >= FULL_UTILISATION * m["capacity"]) & (m["capacity"] > 0)).sum()) if minutes_count else 0
     break_even = _ratio(gsu_cost, capacity)
+    raw_value = _raw_token_value(tokens, billing, period) if tokens is not None else None
     return {
         "Period": period.label,
         "Average GSUs": float(m["gsu_limit"].mean()) if minutes_count else 0.0,
@@ -210,6 +578,7 @@ def _actuals_row(period: Period, minutes: pd.DataFrame, billing: pd.DataFrame, g
         "GSU cost per 1M units of capacity": break_even * 1_000_000 if break_even is not None else None,
         "Break-even utilisation": (break_even / price) if (break_even is not None and price) else None,
         "Pay-as-you-go value of GSU traffic": value,
+        "Pay-as-you-go value of GSU traffic (raw tokens x prices)": raw_value,
         "GSU saving (negative = overspend)": (value - gsu_cost) if value is not None else None,
         "Spillover cost (estimate)": spillover * price if price is not None else None,
         "Shared cost (estimate)": shared * price if price is not None else None,
@@ -219,7 +588,7 @@ def _actuals_row(period: Period, minutes: pd.DataFrame, billing: pd.DataFrame, g
     }
 
 
-def _scenarios(m: pd.DataFrame, price: float, gsu_cost: float, max_gsus: int) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+def _scenarios(m: pd.DataFrame, price: float, gsu_cost: float, max_gsus: int, term_prices: dict[str, float] | None = None) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     demand = (m["dedicated"] + m["spillover"]).to_numpy(dtype=float)
     demand_all = demand + m["shared"].to_numpy(dtype=float)
     per_gsu = m["per_gsu_capacity"].to_numpy(dtype=float)
@@ -230,6 +599,7 @@ def _scenarios(m: pd.DataFrame, price: float, gsu_cost: float, max_gsus: int) ->
     average_gsus = float(m["gsu_limit"].mean()) if minutes else 0.0
     current = int(round(average_gsus))
     top = max(max_gsus, current + 2)
+    term_prices = term_prices or {}
 
     served = [0.0]
     served_all = [0.0]
@@ -244,19 +614,20 @@ def _scenarios(m: pd.DataFrame, price: float, gsu_cost: float, max_gsus: int) ->
         payg = (spill + shared_total) * price
         spill_all = float(demand_all.sum()) - served_all[n]
         payg_all = spill_all * price
-        rows.append(
-            {
-                "GSUs": n,
-                "Current": (f"Yes (actual average {average_gsus:.1f})" if abs(average_gsus - current) >= 0.05 else "Yes") if n == current else "",
-                "GSU cost": gsu_c,
-                "Served by GSU (units)": served[n],
-                "Utilisation": _ratio(served[n], n * float(per_gsu.sum())) if n else None,
-                "Spillover (units)": spill,
-                "Pay-as-you-go cost (spillover + shared)": payg,
-                "Total cost": gsu_c + payg,
-                "If shared traffic used the GSUs: total cost": gsu_c + payg_all,
-            }
-        )
+        row = {
+            "GSUs": n,
+            "Current": (f"Yes (actual average {average_gsus:.1f})" if abs(average_gsus - current) >= 0.05 else "Yes") if n == current else "",
+            "GSU cost": gsu_c,
+            "Served by GSU (units)": served[n],
+            "Utilisation": _ratio(served[n], n * float(per_gsu.sum())) if n else None,
+            "Spillover (units)": spill,
+            "Pay-as-you-go cost (spillover + shared)": payg,
+            "Total cost": gsu_c + payg,
+            "If shared traffic used the GSUs: total cost": gsu_c + payg_all,
+        }
+        for term, day_price in term_prices.items():
+            row[f"Total cost at the {term} GSU price"] = n * float(day_price) * minutes / 1440.0 + payg
+        rows.append(row)
     table = pd.DataFrame(rows)
     base = table.loc[table["GSUs"] == current, "Total cost"]
     base_all = table.loc[table["GSUs"] == current, "If shared traffic used the GSUs: total cost"]
@@ -302,6 +673,16 @@ def _scenarios(m: pd.DataFrame, price: float, gsu_cost: float, max_gsus: int) ->
     return table, pd.DataFrame(marginal), meta
 
 
+def replay_cost(m: pd.DataFrame, gsus: float, price: float, cost_per_gsu_minute: float) -> float:
+    if m is None or m.empty:
+        return 0.0
+    demand = (m["dedicated"] + m["spillover"]).to_numpy(dtype=float)
+    per_gsu = m["per_gsu_capacity"].to_numpy(dtype=float)
+    served = float(np.minimum(demand, gsus * per_gsu).sum())
+    payg_units = float(demand.sum()) - served + float(m["shared"].sum())
+    return gsus * cost_per_gsu_minute * len(m) + payg_units * price
+
+
 def _hour_profile(m: pd.DataFrame) -> pd.DataFrame:
     if m.empty:
         return pd.DataFrame()
@@ -316,7 +697,7 @@ def _hour_profile(m: pd.DataFrame) -> pd.DataFrame:
     average = per_day.groupby("local_hour").mean()
     work["minute_utilisation"] = np.where(work["capacity"] > 0, work["dedicated"] / work["capacity"].where(work["capacity"] > 0, 1), 0.0)
     peak = work.groupby("local_hour")["minute_utilisation"].max()
-    full = work.assign(full=work["dedicated"] >= FULL_UTILISATION * work["capacity"]).groupby("local_hour")["full"].mean()
+    full = work.assign(full=(work["dedicated"] >= FULL_UTILISATION * work["capacity"]) & (work["capacity"] > 0)).groupby("local_hour")["full"].mean()
     table = pd.DataFrame(
         {
             "Hour (IST)": [f"{h:02d}:00" for h in average.index],
@@ -333,10 +714,11 @@ def _hour_profile(m: pd.DataFrame) -> pd.DataFrame:
     return table
 
 
-def _daily(minutes: pd.DataFrame, billing: pd.DataFrame, cost_daily: pd.DataFrame, period: Period, config: AppConfig) -> pd.DataFrame:
+def _daily(minutes: pd.DataFrame, billing: pd.DataFrame, cost_daily: pd.DataFrame, period: Period, config: AppConfig, tokens: pd.DataFrame | None = None) -> pd.DataFrame:
     m = _in(minutes, period)
-    if m.empty:
+    if m is None or m.empty:
         return pd.DataFrame()
+    token_totals = tokens.groupby("usage_date")["tokens"].sum() if tokens is not None and len(tokens) else pd.Series(dtype=float)
     rows = []
     for day in sorted(m["usage_date"].unique()):
         day_ts = pd.Timestamp(day)
@@ -347,10 +729,13 @@ def _daily(minutes: pd.DataFrame, billing: pd.DataFrame, cost_daily: pd.DataFram
                 "Date": day_ts.date(),
                 "GSUs": row["Average GSUs"],
                 "Utilisation": row["Utilisation"],
+                "GSU capacity (units)": row["GSU capacity (units)"],
                 "Served by GSU (units)": row["Served by GSU (units)"],
                 "Spillover (units)": row["Spillover (units)"],
                 "Shared (units)": row["Shared (units)"],
+                "Tokens (all traffic types)": float(token_totals.get(day_ts, 0.0)),
                 "GSU cost": row["GSU cost"],
+                "Pay-as-you-go cost (billed)": row["Pay-as-you-go cost (billed)"],
                 "Pay-as-you-go value of GSU traffic": row["Pay-as-you-go value of GSU traffic"],
                 "GSU saving (negative = overspend)": row["GSU saving (negative = overspend)"],
                 "Spillover cost (estimate)": row["Spillover cost (estimate)"],
@@ -497,15 +882,11 @@ def attribute_shared(minutes: pd.DataFrame, billing: pd.DataFrame, period: Perio
     return teams, outside_detail, info
 
 
-def _token_traffic(monitoring: GsuMonitoring, period: Period, config: AppConfig) -> pd.DataFrame:
-    tokens = monitoring.tokens
+def _token_traffic(tokens: pd.DataFrame, period: Period) -> pd.DataFrame:
     if tokens is None or tokens.empty:
         return pd.DataFrame()
-    frame = tokens.copy()
-    frame["hour"] = pd.to_datetime(frame["hour"], utc=True)
-    frame["usage_date"] = _local_date(frame["hour"], config.timezone)
-    frame = _in(frame, period)
-    if frame.empty:
+    frame = _in(tokens, period)
+    if frame is None or frame.empty:
         return pd.DataFrame()
     pivot = frame.pivot_table(index="type", columns="request_type", values="tokens", aggfunc="sum", fill_value=0.0)
     for column in ("dedicated", "spillover", "shared"):
@@ -521,32 +902,66 @@ def _token_traffic(monitoring: GsuMonitoring, period: Period, config: AppConfig)
     return table
 
 
-def _empty_result(reason: str) -> GsuResult:
+def _empty_result(reason: str, flag: bool = True) -> GsuResult:
     sheet = Sheet("GSU Economics", [Block(pd.DataFrame({"Status": [reason]}), title="GSU economics not available")])
-    return GsuResult(sheet=sheet, flags=[f"GSU economics not produced: {reason}"], available=False)
+    flags = [f"GSU economics not produced: {reason}"] if flag else []
+    return GsuResult(sheet=sheet, flags=flags, available=False)
 
 
-def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, config: AppConfig) -> GsuResult:
+def _term_prices(config: AppConfig, fees: pd.DataFrame) -> dict[str, float]:
+    prices: dict[str, float] = {}
+    for term, price in (config.gsu.term_prices or {}).items():
+        try:
+            prices[normal_term(term)] = float(price)
+        except (TypeError, ValueError):
+            continue
+    for order in config.gsu_orders:
+        term = normal_term(order.term)
+        if order.price_per_gsu_day and term and term not in prices:
+            prices[term] = float(order.price_per_gsu_day)
+    if fees is not None and len(fees):
+        by_term = fees[fees["term"] != ""].groupby("term")[["amount", "gsu_days"]].sum()
+        for term, row in by_term.iterrows():
+            if term not in prices and row["gsu_days"] > 0:
+                prices[str(term)] = float(row["amount"]) / float(row["gsu_days"])
+    return prices
+
+
+def _pair_term_and_end(config: AppConfig, model: str, location: str, day: date, fees: pd.DataFrame) -> tuple[str, date | None]:
+    pair_orders = orders_for(config, model, location)
+    active = [order for order in pair_orders if order.active_on(day)]
+    if active:
+        terms = sorted({normal_term(order.term) for order in active if order.term})
+        return ", ".join(terms), max(order.end for order in active)
+    term = ""
+    if fees is not None and len(fees):
+        recent = fees[(fees["term"] != "") & (fees["amount"] > 0)].sort_values("usage_date")
+        if len(recent):
+            term = str(recent["term"].iloc[-1])
+    end = config.gsu.commitment_end if (len(config.gsu_orders) == 0 and model == config.gsu.model_id) else None
+    return term, end
+
+
+def _section(
+    model: str,
+    location: str,
+    minutes: pd.DataFrame,
+    billing: pd.DataFrame,
+    tokens: pd.DataFrame,
+    cost_daily: pd.DataFrame,
+    plan: ReportPlan,
+    config: AppConfig,
+    weights: dict,
+    weight_source: str,
+    weight_notes: list[str],
+    fees: pd.DataFrame,
+    term_prices: dict[str, float],
+    multi: bool,
+) -> PairSection:
     gsu = config.gsu
-    if not gsu.enabled:
-        return _empty_result("disabled in report.yaml (gsu.enabled).")
-    if inputs is None or inputs.monitoring is None:
-        reason = inputs.monitoring_error if inputs and inputs.monitoring_error else "no Cloud Monitoring data was collected."
-        return _empty_result(f"Cloud Monitoring data unavailable ({reason})")
-
-    start = min(p.start for p in plan.periods)
-    window_start, window_end = hour_window(config.timezone, start, plan.report_day)
-    minutes, coverage = prepare_minutes(inputs.monitoring, config, window_start, window_end)
-    billing = prepare_billing(inputs.hourly_billing, config)
-    cost_daily = gsu_cost_series(included)
-
+    prefix = f"{model} ({location}): " if multi else ""
     flags: list[str] = []
-    if inputs.billing_error:
-        flags.append(f"Hourly billing query for GSU analysis failed: {inputs.billing_error}")
-    if coverage < 0.95:
-        flags.append(f"Cloud Monitoring covered only {coverage:.0%} of the hours in the GSU analysis window; GSU figures are partial.")
-
-    actual_rows = [_actuals_row(p, minutes, billing, _gsu_cost(cost_daily, p, minutes, config)) for p in plan.periods]
+    actual_rows = [_actuals_row(p, minutes, billing, _gsu_cost(cost_daily, p, minutes, config), tokens) for p in plan.periods]
     actuals = pd.DataFrame(actual_rows)
 
     main = plan.main_period
@@ -554,27 +969,39 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
     price = (main_row["Pay-as-you-go price per 1M units"] or 0.0) / 1_000_000
     m_main = _in(minutes, main)
     gsu_cost_main = main_row["GSU cost"]
+    term, commitment_end = _pair_term_and_end(config, model, location, plan.report_day, fees)
     scenarios, marginal, meta = (pd.DataFrame(), pd.DataFrame(), {})
-    if price > 0 and len(m_main):
-        scenarios, marginal, meta = _scenarios(m_main, price, gsu_cost_main, gsu.scenario_max_gsus)
+    has_gsus = float(m_main["gsu_limit"].sum()) > 0 if len(m_main) else False
+    held = m_main[m_main["gsu_limit"] > 0] if has_gsus else m_main
+    partial = has_gsus and len(held) < len(m_main)
+    held_days = int(held["usage_date"].nunique()) if len(held) else 0
+    if price > 0 and len(held):
+        alternatives = {t: p for t, p in term_prices.items() if t != term}
+        scenarios, marginal, meta = _scenarios(held, price, gsu_cost_main, gsu.scenario_max_gsus, alternatives)
     else:
-        flags.append("No pay-as-you-go price could be derived for the GSU model in this period, so GSU scenarios were skipped.")
+        flags.append(f"{prefix}No pay-as-you-go price could be derived for {model} in this period, so GSU scenarios were skipped.")
 
-    profile = _hour_profile(m_main)
-    daily = _daily(minutes, billing, cost_daily, main, config)
+    profile = _hour_profile(held)
+    daily = _daily(minutes, billing, cost_daily, main, config, tokens)
     teams, outside, info = attribute_shared(minutes, billing, main, config)
-    traffic = _token_traffic(inputs.monitoring, main, config)
+    traffic = _token_traffic(tokens, main)
 
     calibration_rows = [
         ("Throughput units", "Burndown-adjusted tokens, as Google measures usage against the GSU limit (consumed_token_throughput)."),
-        ("Token weights used for billed tokens", ", ".join(f"{k} {v:g}" for k, v in gsu.token_weights.items())),
+        ("Token weights used for billed tokens", ", ".join(f"{k} {v:.3g}" for k, v in weights.items())),
+        ("Source of the token weights", weight_source),
+    ]
+    calibration_rows += [("Weight calculation note", note) for note in weight_notes]
+    calibration_rows.append(
         (
             "Calibration factor (Monitoring pay-as-you-go units / weighted billed tokens)",
             f"{info['calibration']:.3f}" if info.get("calibration") else "Not available",
-        ),
-        ("Monitoring coverage of the window", f"{coverage:.0%}"),
-        ("Hours analysed / hours with spare GSU capacity (no spillover)", f"{info['hours']} / {info['headroom_hours']}"),
-    ]
+        )
+    )
+    calibration_rows.append(("Hours analysed / hours with spare GSU capacity (no spillover)", f"{info['hours']} / {info['headroom_hours']}"))
+    per_gsu_tps = float(m_main.loc[m_main["gsu_limit"] > 0, "per_gsu_capacity"].median() / 60.0) if has_gsus else None
+    if per_gsu_tps:
+        calibration_rows.append(("Capacity per GSU (units per second)", f"{per_gsu_tps:,.0f}"))
     if meta:
         actual_spill = main_row["Spillover (units)"]
         simulated = meta.get("simulated_spillover")
@@ -585,63 +1012,91 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
             )
         )
         calibration_rows.append(("GSU cost per GSU per day (from billing)", format_inr(meta["cost_per_gsu_day"])))
-    if gsu.commitment_end:
-        calibration_rows.append(("Current commitment ends", f"{gsu.commitment_end:%d %b %Y}"))
+    if term:
+        calibration_rows.append(("Term", term))
+    if commitment_end:
+        calibration_rows.append(("Current commitment ends", f"{commitment_end:%d %b %Y}"))
     calibration_rows += [
         ("Granularity", "Scenarios use per-minute demand. GSU capacity applies per second, so real spillover is slightly higher than simulated; the calibration row above shows the gap."),
         ("Shared traffic", "Requests sent as shared never use the GSUs, even when they are idle. Spillover only happens when the GSUs are full."),
         ("Team attribution", "Monitoring has no team labels. Confirmed shared traffic is a lower bound from hours where a team's pay-as-you-go traffic exceeded total spillover. The estimate applies each team's share of shared traffic in idle-capacity hours to busy hours. Exact per-request attribution needs Vertex AI request-response logging."),
+        ("Raw-token check", "The pay-as-you-go value from raw tokens multiplies the GSU-served tokens of each type by that type's billed price. It does not depend on the burndown weights and should be close to the unit-based value."),
         ("Reliability", "Pay-as-you-go traffic has no reserved capacity and can be throttled at peak. Fewer GSUs lowers cost but raises that risk."),
     ]
     if info.get("calibration") and not 0.75 <= info["calibration"] <= 1.33:
         flags.append(
-            f"GSU calibration factor is {info['calibration']:.2f}; billed tokens and Monitoring units disagree by more than 25%. Check gsu.token_weights in report.yaml."
+            f"{prefix}GSU calibration factor is {info['calibration']:.2f}; billed tokens and Monitoring units disagree by more than 25%. Check the token weights for {model}."
         )
+    base = gsu.token_weights
+    if weight_source != WEIGHTS_CONFIGURED:
+        moved = [
+            f"{category} {weights[category]:.2f} (configured {base[category]:g})"
+            for category in ("input", "output")
+            if base.get(category) and abs(weights[category] - base[category]) / base[category] > gsu.weight_change_flag
+        ]
+        if moved:
+            flags.append(
+                f"Burndown weights for {model} calculated from Cloud Monitoring differ from gsu.token_weights by more than {gsu.weight_change_flag:.0%}: "
+                f"{', '.join(moved)}. The calculated weights were used."
+            )
 
     summary: list[tuple[str, str]] = []
     util = main_row["Utilisation"]
     break_even = main_row["Break-even utilisation"]
     saving = main_row["GSU saving (negative = overspend)"]
-    summary.append(("GSUs (average)", f"{main_row['Average GSUs']:.1f}"))
-    summary.append(("Utilisation", f"{util:.1%}" if util is not None else "n/a"))
-    summary.append(("Break-even utilisation", f"{break_even:.1%}" if break_even is not None else "n/a"))
-    summary.append(("GSU cost", format_inr(main_row["GSU cost"])))
+    if partial:
+        summary.append((f"{prefix}GSUs (average while held)", f"{float(held['gsu_limit'].mean()):.1f} on {held_days} day(s) of {int(m_main['usage_date'].nunique())}"))
+    else:
+        summary.append((f"{prefix}GSUs (average)", f"{main_row['Average GSUs']:.1f}"))
+    summary.append((f"{prefix}Utilisation", f"{util:.1%}" if util is not None else "n/a"))
+    summary.append((f"{prefix}Break-even utilisation", f"{break_even:.1%}" if break_even is not None else "n/a"))
+    summary.append((f"{prefix}GSU cost", format_inr(main_row["GSU cost"])))
     if main_row["Pay-as-you-go value of GSU traffic"] is not None:
-        summary.append(("Same traffic at pay-as-you-go prices", format_inr(main_row["Pay-as-you-go value of GSU traffic"])))
+        summary.append((f"{prefix}Same traffic at pay-as-you-go prices", format_inr(main_row["Pay-as-you-go value of GSU traffic"])))
+    if main_row["Pay-as-you-go value of GSU traffic (raw tokens x prices)"] is not None:
+        summary.append((f"{prefix}Same traffic, raw tokens x billed prices", format_inr(main_row["Pay-as-you-go value of GSU traffic (raw tokens x prices)"])))
     if saving is not None:
-        summary.append(("GSU saving" if saving >= 0 else "GSU overspend", format_inr(abs(saving))))
+        summary.append((f"{prefix}GSU saving" if saving >= 0 else f"{prefix}GSU overspend", format_inr(abs(saving))))
     if main_row["Spillover cost (estimate)"] is not None:
-        summary.append(("Spillover cost (estimate)", format_inr(main_row["Spillover cost (estimate)"])))
+        summary.append((f"{prefix}Spillover cost (estimate)", format_inr(main_row["Spillover cost (estimate)"])))
     if main_row["Shared cost (estimate)"] is not None:
-        summary.append(("Shared traffic cost (estimate)", format_inr(main_row["Shared cost (estimate)"])))
+        summary.append((f"{prefix}Shared traffic cost (estimate)", format_inr(main_row["Shared cost (estimate)"])))
     if main_row["Avoidable shared cost (estimate)"] is not None:
-        summary.append(("Shared sent while GSUs had spare capacity", format_inr(main_row["Avoidable shared cost (estimate)"])))
+        summary.append((f"{prefix}Shared sent while GSUs had spare capacity", format_inr(main_row["Avoidable shared cost (estimate)"])))
     if meta:
-        summary.append(("Cost-optimal GSU count", f"{meta['best']} (saves {format_inr(meta['saving_best'])} vs {meta['current']} in this period)"))
-        summary.append(("Cost-optimal if shared traffic used the GSUs", f"{meta['best_all']} (saves {format_inr(meta['saving_best_all'])})"))
-    if gsu.commitment_end:
-        summary.append(("Commitment ends", f"{gsu.commitment_end:%d %b %Y}"))
+        summary.append((f"{prefix}Cost-optimal GSU count", f"{meta['best']} (saves {format_inr(meta['saving_best'])} vs {meta['current']} in this period)"))
+        summary.append((f"{prefix}Cost-optimal if shared traffic used the GSUs", f"{meta['best_all']} (saves {format_inr(meta['saving_best_all'])})"))
+        capacity = main_row["GSU capacity (units)"]
+        for alt_term, day_price in term_prices.items():
+            if alt_term == term or not capacity or not price:
+                continue
+            alt_cost = float(day_price) * float(m_main["gsu_limit"].sum()) / 1440.0
+            summary.append((f"{prefix}Break-even utilisation at the {alt_term} price", f"{alt_cost / capacity / price:.1%}"))
+    if term:
+        summary.append((f"{prefix}Term", term))
+    if commitment_end:
+        summary.append((f"{prefix}Commitment ends", f"{commitment_end:%d %b %Y}"))
 
-    if saving is not None and saving < 0:
+    if saving is not None and saving < 0 and has_gsus:
         flags.append(
-            f"GSUs cost {format_inr(-saving)} more than the same traffic at pay-as-you-go prices in {main.label} "
+            f"{prefix}GSUs cost {format_inr(-saving)} more than the same traffic at pay-as-you-go prices in {main.label} "
             f"(utilisation {util:.0%}, break-even {break_even:.0%})."
         )
-    if main_row["Avoidable shared cost (estimate)"]:
+    if main_row["Avoidable shared cost (estimate)"] and has_gsus:
         flags.append(
-            f"{format_inr(main_row['Avoidable shared cost (estimate)'])} of shared traffic in {main.label} was sent while the GSUs had spare capacity."
+            f"{prefix}{format_inr(main_row['Avoidable shared cost (estimate)'])} of shared traffic in {main.label} was sent while the GSUs had spare capacity."
         )
     if meta and meta["best"] != meta["current"]:
-        flags.append(f"Cost-optimal GSU count for {main.label} is {meta['best']} (currently {meta['current']}), saving {format_inr(meta['saving_best'])}.")
+        flags.append(f"{prefix}Cost-optimal GSU count for {main.label} is {meta['best']} (currently {meta['current']}), saving {format_inr(meta['saving_best'])}.")
     if len(teams):
         shared_only = teams[teams["Classification"] == CLASS_SHARED_ONLY]
         if len(shared_only):
             names = ", ".join(f"{p} / {t}" for p, t in zip(shared_only["Portfolio"].head(8), shared_only["Team"].head(8)))
-            flags.append(f"Teams sending only shared traffic (bypassing the GSUs): {names}.")
+            flags.append(f"{prefix}Teams sending only shared traffic (bypassing the GSUs): {names}.")
         outside_teams = teams[teams["Classification"] == CLASS_OUTSIDE]
         if len(outside_teams):
             names = ", ".join(f"{p} / {t}" for p, t in zip(outside_teams["Portfolio"].head(8), outside_teams["Team"].head(8)))
-            flags.append(f"Teams calling {gsu.model_id} outside {gsu.location}, where the GSUs cannot serve them: {names}.")
+            flags.append(f"Teams calling {model} outside {location}, where the GSUs cannot serve them: {names}.")
 
     unit_cols = [c for c in actuals.columns if "(units)" in c]
     money_cols = [
@@ -650,6 +1105,7 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
         "Pay-as-you-go price per 1M units",
         "GSU cost per 1M units of capacity",
         "Pay-as-you-go value of GSU traffic",
+        "Pay-as-you-go value of GSU traffic (raw tokens x prices)",
         "GSU saving (negative = overspend)",
         "Spillover cost (estimate)",
         "Shared cost (estimate)",
@@ -657,21 +1113,27 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
         "Blended cost per 1M units",
     ]
     pct_cols = ["Utilisation", "Share of minutes at full capacity", "Break-even utilisation"]
+    title_prefix = f"{model}, {location}: " if multi else ""
     blocks = [
         Block(
-            pd.DataFrame(summary, columns=["Item", main.label]),
-            title=f"GSU verdict, {main.label} ({gsu.model_id}, {gsu.location})",
+            pd.DataFrame([(k[len(prefix):] if prefix and k.startswith(prefix) else k, v) for k, v in summary], columns=["Item", main.label]),
+            title=f"GSU verdict, {main.label} ({model}, {location})",
             note="Positive saving means the GSUs cost less than the same traffic would at pay-as-you-go prices.",
         ),
-        Block(actuals, title="Actuals by period", money=money_cols, numbers=unit_cols + ["Average GSUs"], integers=["Minutes at full capacity"], percents=pct_cols),
+        Block(actuals, title=f"{title_prefix}Actuals by period", money=money_cols, numbers=unit_cols + ["Average GSUs"], integers=["Minutes at full capacity"], percents=pct_cols),
     ]
     if len(scenarios):
+        scenario_money = [c for c in scenarios.columns if "cost" in c.lower() or c == "Difference from current"]
         blocks.append(
             Block(
                 scenarios,
-                title=f"Scenarios: total cost for 0 to {int(scenarios['GSUs'].max())} GSUs, {main.label}",
-                note="Each row replays the period minute by minute with that many GSUs. Shared traffic stays pay-as-you-go unless stated.",
-                money=["GSU cost", "Pay-as-you-go cost (spillover + shared)", "Total cost", "If shared traffic used the GSUs: total cost", "Difference from current"],
+                title=f"{title_prefix}Scenarios: total cost for 0 to {int(scenarios['GSUs'].max())} GSUs, {main.label}",
+                note=(
+                    "Each row replays the period minute by minute with that many GSUs. Shared traffic stays pay-as-you-go unless stated. "
+                    "Columns at other terms use the price per GSU per day for that term."
+                    + (f" Only the {held_days} day(s) when {model} had GSUs are replayed." if partial else "")
+                ),
+                money=scenario_money,
                 numbers=["Served by GSU (units)", "Spillover (units)"],
                 percents=["Utilisation"],
                 integers=["GSUs"],
@@ -680,7 +1142,7 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
         blocks.append(
             Block(
                 marginal,
-                title="Value of each GSU",
+                title=f"{title_prefix}Value of each GSU",
                 note="The k-th GSU only serves demand above what the first k-1 GSUs can handle.",
                 money=["Pay-as-you-go value of units served", "Cost of this GSU", "Net (value minus cost)"],
                 numbers=["Units served"],
@@ -691,7 +1153,7 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
     blocks.append(
         Block(
             profile,
-            title=f"Hour-of-day profile (IST), average per day, {main.label}",
+            title=f"{title_prefix}Hour-of-day profile (IST), average per day, {main.label}",
             numbers=[c for c in profile.columns if "(units)" in c],
             percents=["Average utilisation", "Peak minute utilisation", "Share of minutes at full capacity"],
         )
@@ -699,9 +1161,9 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
     blocks.append(
         Block(
             daily,
-            title="Daily GSU economics",
+            title=f"{title_prefix}Daily GSU economics",
             money=[c for c in daily.columns if "cost" in c.lower() or "value" in c.lower() or "saving" in c.lower()],
-            numbers=[c for c in daily.columns if "(units)" in c] + ["GSUs"],
+            numbers=[c for c in daily.columns if "(units)" in c or "Tokens" in c] + ["GSUs"],
             percents=["Utilisation"],
             dates=["Date"],
         )
@@ -711,9 +1173,9 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
     blocks.append(
         Block(
             teams,
-            title=f"Shared traffic by portfolio and team, {main.label}",
+            title=f"{title_prefix}Shared traffic by portfolio and team, {main.label}",
             note=(
-                f"Only {gsu.model_id} pay-as-you-go traffic in {config.gsu.project}. Confirmed shared is certain; estimated shared uses the team's share of "
+                f"Only {model} pay-as-you-go traffic in {gsu.project}. Confirmed shared is certain; estimated shared uses the team's share of "
                 "shared traffic in hours when the GSUs had spare capacity. Teams with no pay-as-you-go traffic do not appear: they run entirely on the GSUs."
             ),
             money=team_money,
@@ -743,26 +1205,27 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
         blocks.append(
             Block(
                 portfolios,
-                title="Shared traffic by portfolio",
+                title=f"{title_prefix}Shared traffic by portfolio",
                 money=[c for c in portfolios.columns if "cost" in c.lower()],
                 numbers=[c for c in portfolios.columns if "tokens" in c.lower()],
             )
         )
-    blocks.append(Block(outside, title=f"{gsu.model_id} traffic outside {gsu.location} (never served by the GSUs)", money=["Cost"], numbers=["Tokens"]))
+    blocks.append(Block(outside, title=f"{model} traffic outside {location} (never served by the GSUs)", money=["Cost"], numbers=["Tokens"]))
     blocks.append(
         Block(
             traffic,
-            title=f"Tokens by traffic type from Cloud Monitoring, {main.label}",
+            title=f"{title_prefix}Tokens by traffic type from Cloud Monitoring, {main.label}",
             note="Served by GSU tokens never appear in the billing export. Monitoring cannot attribute them to portfolios.",
             numbers=[c for c in traffic.columns if c != "Token type"],
         )
     )
-    blocks.append(Block(pd.DataFrame(calibration_rows, columns=["Item", "Detail"]), title="Method, calibration and notes"))
+    blocks.append(Block(pd.DataFrame(calibration_rows, columns=["Item", "Detail"]), title=f"{title_prefix}Method, calibration and notes"))
 
     hourly_store = pd.DataFrame()
     if len(m_main):
+        store_period = Period("store", "store", plan.report_day, plan.report_day) if plan.report_type != "monthly" else main
         hourly_store = (
-            _in(minutes, Period("store", "store", plan.report_day, plan.report_day) if plan.report_type != "monthly" else main)
+            _in(minutes, store_period)
             .groupby("hour", as_index=False)
             .agg(
                 gsu_limit=("gsu_limit", "max"),
@@ -772,14 +1235,544 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
                 shared=("shared", "sum"),
             )
         )
+        hourly_store.insert(1, "model", model)
+        hourly_store.insert(2, "location", location)
 
-    return GsuResult(
-        sheet=Sheet("GSU Economics", blocks),
+    if len(actuals):
+        actuals.insert(0, "Model", model)
+        actuals.insert(1, "Region", location)
+    if len(teams):
+        teams.insert(0, "Model", model)
+
+    return PairSection(
+        model=model,
+        location=location,
+        blocks=blocks,
         flags=flags,
         summary=summary,
         actuals=actuals,
         scenarios=scenarios,
         teams=teams,
         hourly=hourly_store,
+        daily=daily,
+        minutes=minutes,
+        price=price,
+        cost_daily=cost_daily,
+        weights=weights,
+        weight_source=weight_source,
+        term=term,
+        commitment_end=commitment_end,
+    )
+
+
+def _store_daily(section: PairSection, minutes_all: pd.DataFrame, tokens: pd.DataFrame, billing: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
+    m = section.minutes
+    if m is None or m.empty:
+        return pd.DataFrame(columns=DAILY_STORE_COLUMNS)
+    grouped = m.groupby("usage_date").agg(
+        gsu_minutes=("gsu_limit", "sum"),
+        minutes=("gsu_limit", "size"),
+        capacity_units=("capacity", "sum"),
+        dedicated_units=("dedicated", "sum"),
+        spillover_units=("spillover", "sum"),
+        shared_units=("shared", "sum"),
+    )
+    grouped["gsus"] = grouped["gsu_minutes"] / grouped["minutes"].where(grouped["minutes"] > 0, 1)
+    fee = section.cost_daily.groupby("usage_date")["amount"].sum() if section.cost_daily is not None and len(section.cost_daily) else pd.Series(dtype=float)
+    if config.gsu.gsu_cost_per_gsu_day:
+        grouped["gsu_cost"] = float(config.gsu.gsu_cost_per_gsu_day) * grouped["gsu_minutes"] / 1440.0
+    else:
+        grouped["gsu_cost"] = [float(fee.get(day, 0.0)) for day in grouped.index]
+    if billing is not None and len(billing):
+        payg = billing[billing["in_region"]].groupby("usage_date")["amount"].sum()
+    else:
+        payg = pd.Series(dtype=float)
+    grouped["payg_cost"] = [float(payg.get(day, 0.0)) for day in grouped.index]
+    totals = tokens.groupby("usage_date")["tokens"].sum() if tokens is not None and len(tokens) else pd.Series(dtype=float)
+    grouped["tokens"] = [float(totals.get(day, 0.0)) for day in grouped.index]
+    grouped["term"] = section.term
+    grouped["model"] = section.model
+    grouped["location"] = section.location
+    grouped = grouped.reset_index()
+    return grouped[DAILY_STORE_COLUMNS]
+
+
+def _stable_state(day_rows: pd.DataFrame) -> tuple | None:
+    state = []
+    for row in day_rows.itertuples(index=False):
+        gsus = float(row.gsus)
+        if abs(gsus - round(gsus)) > STABLE_TOLERANCE:
+            return None
+        if round(gsus) > 0:
+            state.append((str(row.model), str(row.location), int(round(gsus))))
+    return tuple(sorted(state))
+
+
+def _describe_state(state: tuple) -> str:
+    if not state:
+        return "no GSUs"
+    return ", ".join(f"{gsus} x {model} ({location})" for model, location, gsus in state)
+
+
+def _side_metrics(rows: pd.DataFrame, days: list) -> dict:
+    subset = rows[rows["usage_date"].isin(days)]
+    count = max(1, len(days))
+    gsu_cost = float(subset["gsu_cost"].sum()) / count
+    payg = float(subset["payg_cost"].sum()) / count
+    tokens = float(subset["tokens"].sum()) / count
+    capacity = float(subset["capacity_units"].sum())
+    dedicated = float(subset["dedicated_units"].sum())
+    return {
+        "GSU fee per day": gsu_cost,
+        "Pay-as-you-go cost per day (billed, GSU models in region)": payg,
+        "Total per day": gsu_cost + payg,
+        "Tokens per day (Cloud Monitoring, all traffic types)": tokens,
+        "Cost per 1M tokens": (gsu_cost + payg) / tokens * 1_000_000 if tokens > 0 else None,
+        "Utilisation": dedicated / capacity if capacity > 0 else None,
+        "Spillover units per day": float(subset["spillover_units"].sum()) / count,
+        "Shared units per day": float(subset["shared_units"].sum()) / count,
+    }
+
+
+def change_analysis(
+    daily: pd.DataFrame,
+    sections: dict[tuple[str, str], PairSection],
+    config: AppConfig,
+    max_changes: int = 10,
+) -> tuple[list[dict], list[Block]]:
+    if daily is None or daily.empty:
+        return [], []
+    frame = daily.copy()
+    frame["usage_date"] = pd.to_datetime(frame["usage_date"])
+    days = sorted(frame["usage_date"].unique())
+    states: list[tuple[pd.Timestamp, tuple]] = []
+    for day in days:
+        state = _stable_state(frame[frame["usage_date"] == day])
+        if state is not None:
+            states.append((pd.Timestamp(day), state))
+    window = max(1, int(config.gsu.change_compare_days))
+    changes: list[dict] = []
+    for index in range(1, len(states)):
+        day, state = states[index]
+        previous_state = states[index - 1][1]
+        if state == previous_state:
+            continue
+        before = []
+        j = index - 1
+        while j >= 0 and states[j][1] == previous_state and len(before) < window:
+            before.insert(0, states[j][0])
+            j -= 1
+        after = []
+        k = index
+        while k < len(states) and states[k][1] == state and len(after) < window:
+            after.append(states[k][0])
+            k += 1
+        transition = [d for d in days if states[index - 1][0] < d < day]
+        changes.append({"date": day, "old": previous_state, "new": state, "before": before, "after": after, "transition": transition})
+    changes = changes[-max_changes:][::-1]
+
+    blocks: list[Block] = []
+    for change in changes:
+        before = _side_metrics(frame, change["before"])
+        after = _side_metrics(frame, change["after"])
+        rows = []
+        for metric in before:
+            b, a = before[metric], after[metric]
+            delta = (a - b) if (a is not None and b is not None) else None
+            pct = (delta / b) if (delta is not None and b and metric != "Utilisation") else None
+            rows.append({"Measure": metric, "Before": b, "After": a, "Change": delta, "Change %": pct})
+        old_pairs = {(m, l): n for m, l, n in change["old"]}
+        new_pairs = {(m, l): n for m, l, n in change["new"]}
+        replay_note = ""
+        if set(old_pairs) == set(new_pairs) and old_pairs:
+            replay_total = 0.0
+            actual_total = 0.0
+            replayed_days = 0
+            for pair, old_n in old_pairs.items():
+                section = sections.get(pair)
+                if section is None:
+                    replayed_days = 0
+                    break
+                m = section.minutes[section.minutes["usage_date"].isin(change["after"])]
+                if m.empty or section.price <= 0:
+                    replayed_days = 0
+                    break
+                gsu_minutes = float(m["gsu_limit"].sum())
+                pair_days = frame[(frame["model"] == pair[0]) & (frame["location"] == pair[1]) & (frame["usage_date"].isin(m["usage_date"].unique()))]
+                fee = float(pair_days["gsu_cost"].sum())
+                cost_per_gsu_minute = fee / gsu_minutes if gsu_minutes else 0.0
+                replay_total += replay_cost(m, old_n, section.price, cost_per_gsu_minute)
+                actual_total += replay_cost(m, float(m["gsu_limit"].mean()), section.price, cost_per_gsu_minute)
+                replayed_days = max(replayed_days, int(m["usage_date"].nunique()))
+            if replayed_days:
+                rows.append({"Measure": "Total per day if the old GSU count had been kept (replayed)", "Before": None, "After": replay_total / replayed_days, "Change": None, "Change %": None})
+                rows.append({"Measure": "Total per day with the new count (replayed)", "Before": None, "After": actual_total / replayed_days, "Change": None, "Change %": None})
+                rows.append({"Measure": "Saving per day from the change (replayed)", "Before": None, "After": (replay_total - actual_total) / replayed_days, "Change": None, "Change %": None})
+                change["replay_saving_per_day"] = (replay_total - actual_total) / replayed_days
+                replay_note = (
+                    f" The replay re-runs the {replayed_days} later day(s) minute by minute with the old count, using the same demand and prices, "
+                    "so it removes the effect of demand growth."
+                )
+            else:
+                replay_note = " No minute-level Cloud Monitoring data for the later days in this run, so no replay."
+        elif old_pairs or new_pairs:
+            replay_note = " The model changed, so a replay with the old count does not apply."
+        table = pd.DataFrame(rows)
+        before_text = f"{change['before'][0]:%d %b} to {change['before'][-1]:%d %b}" if change["before"] else "none"
+        after_text = f"{change['after'][0]:%d %b} to {change['after'][-1]:%d %b}" if change["after"] else "none"
+        transition = f" Changeover day(s) excluded: {', '.join(f'{d:%d %b}' for d in change['transition'])}." if change["transition"] else ""
+        blocks.append(
+            Block(
+                table,
+                title=f"Change on {change['date']:%d %b %Y}: {_describe_state(change['old'])} to {_describe_state(change['new'])}",
+                note=f"Averages per day. Before: {before_text}. After: {after_text}.{transition}{replay_note} Demand also changes over time, so compare the per-1M-token cost and the replay rather than the totals alone.",
+            )
+        )
+    return changes, blocks
+
+
+def _format_change_tables(blocks: list[Block]) -> list[Block]:
+    formatted = []
+    for block in blocks:
+        df = block.df.copy()
+        for column in ("Before", "After", "Change"):
+            df[column] = [
+                _format_measure(measure, value)
+                for measure, value in zip(df["Measure"], df[column])
+            ]
+        df["Change %"] = ["" if v is None or pd.isna(v) else f"{v:+.1%}" for v in df["Change %"]]
+        formatted.append(Block(df, title=block.title, note=block.note))
+    return formatted
+
+
+def _format_measure(measure: str, value) -> str:
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return ""
+    if measure == "Utilisation":
+        return f"{value:.1%}"
+    if "units" in measure or measure.startswith("Tokens"):
+        return f"{value / 1_000_000:,.2f}M"
+    return format_inr(value)
+
+
+def orders_check(
+    config: AppConfig,
+    plan: ReportPlan,
+    fees: pd.DataFrame,
+    sections: dict[tuple[str, str], PairSection],
+) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+    flags: list[str] = []
+    orders = config.gsu_orders
+    order_rows = []
+    for order in orders:
+        if order.end <= plan.report_day:
+            status = "Expired"
+        elif order.start > plan.report_day:
+            status = "Not started"
+        else:
+            status = "Active"
+        days_left = (order.end - plan.report_day).days if status == "Active" else None
+        order_rows.append(
+            {
+                "Order": order.order,
+                "Model": order.model,
+                "Region": order.region,
+                "GSUs": order.gsus,
+                "Term": order.term,
+                "Start": order.start,
+                "End": order.end,
+                "Status": status,
+                "Days left": days_left,
+                "Price per GSU per day (from the file)": order.price_per_gsu_day,
+            }
+        )
+        if status == "Active" and days_left is not None and days_left <= config.gsu.renewal_warning_days:
+            flags.append(
+                f"GSU order {order.order} ({order.gsus:g} x {order.model}, {order.term or 'term not given'}) ends on {order.end:%d %b %Y}, in {days_left} day(s)."
+            )
+    orders_table = pd.DataFrame(order_rows)
+
+    main = plan.main_period
+    day = main.start
+    billed = fees.groupby("usage_date")["gsu_days"].sum() if fees is not None and len(fees) else pd.Series(dtype=float)
+    monitor = {}
+    for pair, section in sections.items():
+        m = section.minutes
+        if m is None or m.empty:
+            continue
+        hours = m.groupby("hour").agg(gsu=("gsu_limit", "max"), observed=("gsu_observed", "max"), usage_date=("usage_date", "first"))
+        observed = hours[hours["observed"]]
+        by_day = observed.groupby("usage_date").agg(gsu=("gsu", "mean"), hours=("gsu", "size"))
+        monitor[pair] = by_day
+    rows = []
+    issues: dict[str, list[date]] = {}
+    while day <= main.end:
+        stamp = pd.Timestamp(day)
+        boundary = any(order.start == day or order.end == day for order in orders)
+        ordered_total = ordered_gsus(orders, day)
+        billed_value = float(billed.get(stamp, np.nan)) if len(billed) else np.nan
+        monitored_total = 0.0
+        monitored_known = False
+        parts = []
+        for pair, by_day in monitor.items():
+            if stamp in by_day.index and by_day.loc[stamp, "hours"] >= MIN_OBSERVED_HOURS:
+                value = float(by_day.loc[stamp, "gsu"])
+                monitored_total += value
+                monitored_known = True
+                if value > 0:
+                    parts.append(f"{value:g} x {pair[0]}")
+                pair_ordered = ordered_gsus(orders_for(config, pair[0], pair[1]), day) if config.gsu_orders_loaded else None
+                if pair_ordered is not None and not boundary and abs(value - pair_ordered) > 0.5:
+                    key = f"Cloud Monitoring shows {value:g} GSUs of {pair[0]} in {pair[1]} but gsu_orders.yaml lists {pair_ordered:g}"
+                    issues.setdefault(key, []).append(day)
+        status = []
+        if boundary:
+            status.append("Order start or end day")
+        else:
+            if config.gsu_orders_loaded and not np.isnan(billed_value) and abs(billed_value - ordered_total) > 0.5:
+                key = f"Billing shows GSU fees for {billed_value:.1f} GSUs but gsu_orders.yaml lists {ordered_total:g}"
+                issues.setdefault(key, []).append(day)
+                status.append("Billing differs from orders")
+            if monitored_known and not np.isnan(billed_value) and abs(billed_value - monitored_total) > 0.5:
+                key = f"Billing shows GSU fees for {billed_value:.1f} GSUs but Cloud Monitoring shows {monitored_total:g}"
+                issues.setdefault(key, []).append(day)
+                status.append("Billing differs from Monitoring")
+        rows.append(
+            {
+                "Date": day,
+                "GSUs billed (fee seconds / 86,400)": None if np.isnan(billed_value) else billed_value,
+                "GSUs in Cloud Monitoring": monitored_total if monitored_known else None,
+                "By model": ", ".join(parts),
+                "GSUs in gsu_orders.yaml": ordered_total if config.gsu_orders_loaded else None,
+                "Check": "; ".join(status) or "Consistent",
+            }
+        )
+        day += timedelta(days=1)
+    for message, dates in issues.items():
+        listed = ", ".join(f"{d:%d %b}" for d in dates[:5])
+        more = f" and {len(dates) - 5} more" if len(dates) > 5 else ""
+        flags.append(f"{message} on {len(dates)} day(s) ({listed}{more}).")
+    for pair, section in sections.items():
+        if config.gsu_orders_loaded and not orders_for(config, pair[0], pair[1]) and float(section.minutes["gsu_limit"].sum()) > 0:
+            flags.append(f"Cloud Monitoring shows GSUs of {pair[0]} in {pair[1]}, but gsu_orders.yaml has no order for it. Add the order so the term and end date are known.")
+    if not config.gsu_orders_loaded:
+        flags.append("gsu_orders.yaml was not found in the config folder, so GSU terms, end dates and order cross-checks are not shown. Costs and verdicts are unaffected.")
+    return orders_table, pd.DataFrame(rows), flags
+
+
+def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, config: AppConfig, history: pd.DataFrame | None = None) -> GsuResult:
+    gsu = config.gsu
+    if not gsu.enabled:
+        return _empty_result("disabled in report.yaml (gsu.enabled).")
+    if inputs is None or inputs.monitoring is None:
+        reason = inputs.monitoring_error if inputs and inputs.monitoring_error else "no Cloud Monitoring data was collected."
+        return _empty_result(f"Cloud Monitoring data unavailable ({reason})")
+
+    monitoring = inputs.monitoring
+    start = min(p.start for p in plan.periods)
+    window_start, window_end = hour_window(config.timezone, start, plan.report_day)
+    fees = gsu_fee_daily(included)
+    flags: list[str] = []
+
+    pairs = list(monitoring.pairs) if monitoring.pairs else detect_pairs(monitoring.limits, config, start, plan.report_day)
+    fallback = bool(monitoring.fallback) or not pairs
+    if not pairs:
+        pairs = [(gsu.model_id, gsu.location)]
+    if fallback:
+        fee_total = float(fees["amount"].sum()) if len(fees) else 0.0
+        if abs(fee_total) < 1e-6 and gsu.auto_detect:
+            result = _empty_result("No GSUs were active in this period (no GSU limit in Cloud Monitoring, no active order and no GSU fee in billing).", flag=False)
+            result.flags = ["No GSUs were active in this period, so there is no GSU analysis."]
+            return result
+        if gsu.auto_detect:
+            flags.append(
+                f"No GSU model was detected in Cloud Monitoring; the analysis assumes {gsu.model_id} in {gsu.location} with {gsu.fallback_gsus:g} GSUs (gsu.model_id and gsu.fallback_gsus)."
+            )
+
+    billing_all = prepare_billing(inputs.hourly_billing, config)
+    if inputs.billing_error:
+        flags.append(f"Hourly billing query for GSU analysis failed: {inputs.billing_error}")
+
+    tokens_all = monitoring.tokens if monitoring.tokens is not None else pd.DataFrame(columns=TOKEN_COLUMNS)
+    characters_all = monitoring.characters
+    multi = len(pairs) > 1
+
+    pair_minutes: dict[tuple[str, str], pd.DataFrame] = {}
+    coverage_hours: set = set()
+    for model, location in pairs:
+        frame, _ = prepare_minutes(monitoring, config, window_start, window_end, model, location, use_fallback=fallback)
+        pair_minutes[(model, location)] = frame
+    expected_hours = max(1, int((window_end - window_start).total_seconds() // 3600))
+    for frame_source in (monitoring.minutes, monitoring.limits):
+        if frame_source is not None and len(frame_source):
+            column = "minute" if "minute" in frame_source.columns else "hour"
+            coverage_hours.update(pd.to_datetime(frame_source[column], utc=True).dt.floor("h").unique())
+    window_hours = pd.date_range(pd.Timestamp(window_start), pd.Timestamp(window_end), freq="h", inclusive="left")
+    coverage = len(set(window_hours).intersection(coverage_hours)) / expected_hours
+    if coverage < 0.95:
+        flags.append(f"Cloud Monitoring covered only {coverage:.0%} of the hours in the GSU analysis window; GSU figures are partial.")
+
+    fee_by_pair, fee_flags = split_fee(fees, pair_minutes, config)
+    if gsu.gsu_cost_per_gsu_day:
+        fee_flags = []
+    flags.extend(fee_flags)
+    term_prices = _term_prices(config, fees)
+
+    sections: dict[tuple[str, str], PairSection] = {}
+    for model, location in pairs:
+        pair = (model, location)
+        minutes = pair_minutes[pair]
+        tokens = _prepare_tokens(_select(tokens_all, model, location, config), config)
+        characters = _select(characters_all, model, location, config) if characters_all is not None else None
+        weights, source, notes = calibrate_weights(tokens, characters, minutes, config)
+        billing = billing_for_pair(billing_all, model, location, weights, config)
+        sections[pair] = _section(
+            model,
+            location,
+            minutes,
+            billing,
+            tokens,
+            fee_by_pair[pair],
+            plan,
+            config,
+            weights,
+            source,
+            notes,
+            fees,
+            term_prices,
+            multi,
+        )
+
+    store_frames = []
+    for pair, section in sections.items():
+        tokens = _prepare_tokens(_select(tokens_all, pair[0], pair[1], config), config)
+        billing = billing_for_pair(billing_all, pair[0], pair[1], section.weights, config)
+        store_frames.append(_store_daily(section, section.minutes, tokens, billing, config))
+    daily_store = pd.concat([f for f in store_frames if len(f)], ignore_index=True) if any(len(f) for f in store_frames) else pd.DataFrame(columns=DAILY_STORE_COLUMNS)
+
+    combined = daily_store.copy()
+    if history is not None and len(history):
+        past = history.copy()
+        past["usage_date"] = pd.to_datetime(past["usage_date"])
+        first_current = pd.to_datetime(combined["usage_date"]).min() if len(combined) else None
+        if first_current is not None:
+            past = past[past["usage_date"] < first_current]
+        combined = pd.concat([past[[c for c in DAILY_STORE_COLUMNS if c in past.columns]], combined], ignore_index=True)
+    changes, change_blocks = change_analysis(combined, sections, config)
+
+    orders_table, check_table, order_flags = orders_check(config, plan, fees, sections)
+    flags.extend(order_flags)
+
+    for section in sections.values():
+        flags.extend(section.flags)
+
+    main = plan.main_period
+    overview_rows = []
+    for section in sections.values():
+        row = section.actuals.iloc[-1] if len(section.actuals) else None
+        overview_rows.append(
+            {
+                "Model": section.model,
+                "Region": section.location,
+                "Average GSUs": float(row["Average GSUs"]) if row is not None else 0.0,
+                "Utilisation": row["Utilisation"] if row is not None else None,
+                "Break-even utilisation": row["Break-even utilisation"] if row is not None else None,
+                "GSU cost": float(row["GSU cost"]) if row is not None else 0.0,
+                "Pay-as-you-go value of GSU traffic": row["Pay-as-you-go value of GSU traffic"] if row is not None else None,
+                "GSU saving (negative = overspend)": row["GSU saving (negative = overspend)"] if row is not None else None,
+                "Term": section.term,
+                "Commitment ends": section.commitment_end,
+                "Days to end": (section.commitment_end - plan.report_day).days if section.commitment_end else None,
+                "Token weights source": section.weight_source,
+            }
+        )
+    overview = pd.DataFrame(overview_rows)
+    if multi and len(overview):
+        total = {
+            "Model": "Total",
+            "Region": "",
+            "Average GSUs": float(overview["Average GSUs"].sum()),
+            "GSU cost": float(overview["GSU cost"].sum()),
+            "Pay-as-you-go value of GSU traffic": float(pd.to_numeric(overview["Pay-as-you-go value of GSU traffic"], errors="coerce").sum()),
+            "GSU saving (negative = overspend)": float(pd.to_numeric(overview["GSU saving (negative = overspend)"], errors="coerce").sum()),
+        }
+        overview = pd.concat([overview, pd.DataFrame([total])], ignore_index=True)
+
+    blocks: list[Block] = [
+        Block(
+            overview,
+            title=f"GSUs by model and region, {main.label}",
+            note="Models and regions are detected from Cloud Monitoring (dedicated_gsu_limit) and gsu_orders.yaml. When two models have GSUs on the same day, the fee is split by GSU-hours.",
+            money=["GSU cost", "Pay-as-you-go value of GSU traffic", "GSU saving (negative = overspend)"],
+            numbers=["Average GSUs"],
+            percents=["Utilisation", "Break-even utilisation"],
+            integers=["Days to end"],
+            dates=["Commitment ends"],
+        )
+    ]
+    for section in sections.values():
+        blocks.extend(section.blocks)
+
+    fee_terms = pd.DataFrame()
+    if len(fees):
+        main_fees = _in(fees, main)
+        if main_fees is not None and len(main_fees):
+            fee_terms = main_fees.groupby("term", as_index=False).agg(amount=("amount", "sum"), gsu_days=("gsu_days", "sum"))
+            fee_terms["Fee per GSU per day"] = np.where(fee_terms["gsu_days"] > 0, fee_terms["amount"] / fee_terms["gsu_days"].where(fee_terms["gsu_days"] > 0, 1), np.nan)
+            fee_terms["term"] = fee_terms["term"].replace("", "Term not in SKU name")
+            fee_terms = fee_terms.rename(columns={"term": "Term (from the SKU name)", "amount": "GSU fee", "gsu_days": "GSU-days billed"})
+    order_blocks = [
+        Block(
+            orders_table if len(orders_table) else pd.DataFrame({"Status": ["gsu_orders.yaml not found or empty."]}),
+            title="GSU orders (gsu_orders.yaml)",
+            note="Maintained by hand from the Provisioned Throughput orders page. Neither billing nor Cloud Monitoring records the term or end date.",
+            numbers=["GSUs"],
+            integers=["Days left"],
+            money=["Price per GSU per day (from the file)"],
+            dates=["Start", "End"],
+        ),
+        Block(fee_terms, title=f"GSU fee by term, {main.label}", money=["GSU fee", "Fee per GSU per day"], numbers=["GSU-days billed"]),
+        Block(
+            check_table,
+            title=f"Daily cross-check: billing, Cloud Monitoring and orders, {main.label}",
+            note="Order start and end days are partial days and are not checked. Differences under half a GSU are ignored.",
+            numbers=["GSUs billed (fee seconds / 86,400)", "GSUs in Cloud Monitoring", "GSUs in gsu_orders.yaml"],
+            dates=["Date"],
+        ),
+    ]
+    if change_blocks:
+        order_blocks.extend(_format_change_tables(change_blocks))
+    else:
+        order_blocks.append(
+            Block(
+                pd.DataFrame({"Status": ["No change in GSU count or model in the data available to this run (this window plus the GSU history in BigQuery)."]}),
+                title="Changes in GSU count or model",
+            )
+        )
+
+    hourly_store = pd.concat([s.hourly for s in sections.values() if len(s.hourly)], ignore_index=True) if any(len(s.hourly) for s in sections.values()) else pd.DataFrame()
+    actuals = pd.concat([s.actuals for s in sections.values() if len(s.actuals)], ignore_index=True) if sections else pd.DataFrame()
+    teams_frames = [s.teams for s in sections.values() if len(s.teams)]
+    teams = pd.concat(teams_frames, ignore_index=True) if teams_frames else pd.DataFrame()
+    if len(teams) and "Estimated shared cost" in teams.columns:
+        teams = teams.sort_values(["Estimated shared cost", "Pay-as-you-go cost (GSU region)"], ascending=False).reset_index(drop=True)
+    summary = [item for s in sections.values() for item in s.summary]
+    first = next(iter(sections.values()))
+
+    economics = Sheet("GSU Economics", blocks)
+    orders_sheet = Sheet("GSU Orders and Changes", order_blocks)
+    return GsuResult(
+        sheet=economics,
+        flags=flags,
+        summary=summary,
+        actuals=actuals,
+        scenarios=first.scenarios,
+        teams=teams,
+        hourly=hourly_store,
         available=True,
+        sheets=[economics, orders_sheet],
+        daily=daily_store,
+        models=[f"{m} ({l})" for m, l in sections],
+        changes=changes,
+        weights={f"{m} ({l})": s.weights for (m, l), s in sections.items()},
     )

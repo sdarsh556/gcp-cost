@@ -1,0 +1,22 @@
+{
+  "displayName": "Cost reporter: job execution failed",
+  "documentation": {
+    "content": "An execution of the Cloud Run job __JOB_NAME__ failed. Open Cloud Run, Jobs, __JOB_NAME__, Executions and read the logs of the failed execution. The report email for today may not have been sent.",
+    "mimeType": "text/markdown"
+  },
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "Failed execution of __JOB_NAME__",
+      "conditionPrometheusQueryLanguage": {
+        "query": "sum(increase(run_googleapis_com:job_completed_execution_count{monitored_resource=\"cloud_run_job\",job_name=\"__JOB_NAME__\",result=\"failed\"}[30m])) > 0",
+        "duration": "0s",
+        "evaluationInterval": "300s"
+      }
+    }
+  ],
+  "alertStrategy": {
+    "autoClose": "86400s"
+  },
+  "notificationChannels": ["__CHANNEL__"]
+}

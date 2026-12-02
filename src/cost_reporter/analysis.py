@@ -1181,7 +1181,40 @@ def _daily_totals(included: pd.DataFrame) -> pd.DataFrame:
     return included.groupby(["usage_date", "bucket", "owner_label", "line_item"], as_index=False)["amount"].sum()
 
 
-def _subject(plan: ReportPlan, config: AppConfig, provisional: bool) -> tuple[str, str]:
+def data_check_result(included: pd.DataFrame, plan: ReportPlan, config: AppConfig) -> dict | None:
+    days = max(1, int(config.thresholds.data_check_days))
+    daily = included.groupby("usage_date")["amount"].sum()
+    daily.index = pd.to_datetime(daily.index)
+    report_day = pd.Timestamp(plan.report_day)
+    first_day = pd.Timestamp(plan.report_day - timedelta(days=days))
+    previous = daily[(daily.index >= first_day) & (daily.index < report_day)]
+    if len(previous) < min(3, days):
+        return None
+    average = float(previous.mean())
+    total = float(daily.get(report_day, 0.0))
+    ratio = total / average if average > 0 else None
+    failed = ratio is not None and ratio < config.thresholds.data_check_min_ratio
+    message = (
+        f"Data check failed: the total for {plan.report_day:%d %b %Y} is {format_inr(total)}, {ratio:.0%} of the "
+        f"{len(previous)}-day average of {format_inr(average)} (minimum {config.thresholds.data_check_min_ratio:.0%}). "
+        "The billing export may be incomplete; check before forwarding."
+        if failed
+        else ""
+    )
+    return {"failed": failed, "total": total, "average": average, "ratio": ratio, "days": len(previous), "message": message}
+
+
+def _tieout_difference(included: pd.DataFrame, plan: ReportPlan, config: AppConfig, extras: Extras) -> float | None:
+    if extras.pacific_daily is None or len(extras.pacific_daily) == 0:
+        return None
+    console = extras.pacific_daily.copy()
+    console["usage_date"] = pd.to_datetime(console["usage_date"])
+    regular = console[console["cost_type"].str.lower() == "regular"]
+    period = plan.main_period
+    return _sum(included, period) - (_sum(regular, period, config.measure_column) if len(regular) else 0.0)
+
+
+def _subject(plan: ReportPlan, config: AppConfig, provisional: bool, data_check_failed: bool = False) -> tuple[str, str]:
     prefix = config.email.subject_prefix
     if plan.report_type == MONTHLY:
         subject = f"{prefix} | {plan.main_period.label}"
@@ -1193,7 +1226,9 @@ def _subject(plan: ReportPlan, config: AppConfig, provisional: bool) -> tuple[st
         parts.append(plan.period("mtd").label)
         subject = " | ".join(parts)
         stem = f"GCP_Cost_Report_{plan.report_day:%Y-%m-%d}_{plan.report_type}"
-    if provisional:
+    if data_check_failed:
+        subject += " | Data check failed"
+    elif provisional:
         subject += " | Provisional"
     return subject, stem
 
@@ -1226,11 +1261,21 @@ def build_report(
 
     label_checks = new_labels.compute(included, plan, config)
     token_sheet, token_email, token_flags = tokens.build_sheet(included, plan, config)
-    gsu_result = gsu.analyse(extras.gsu, included, plan, config) if config.gsu.enabled else None
+    gsu_history = history.gsu_daily if history is not None else None
+    gsu_result = gsu.analyse(extras.gsu, included, plan, config, gsu_history) if config.gsu.enabled else None
+    data_check = data_check_result(included, plan, config)
+    tieout_gap = _tieout_difference(included, plan, config, extras)
 
     flags: list[str] = list(extras.config_warnings)
+    if data_check is not None and data_check["failed"]:
+        flags.append(data_check["message"])
     if provisional:
         flags.append(f"Figures are provisional: {completeness.get('detail', 'the report day looks incomplete')}.")
+    if tieout_gap is not None and abs(tieout_gap) > config.thresholds.tieout_max_difference:
+        flags.append(
+            f"The report total for {plan.main_period.label} differs from the billing console basis by {format_inr(tieout_gap)}, "
+            f"more than the {format_inr(config.thresholds.tieout_max_difference)} threshold; see the Reconciliation sheet."
+        )
     if gsu_result is not None:
         flags.extend(gsu_result.flags)
     flags.extend(token_flags)
@@ -1255,7 +1300,7 @@ def build_report(
         _label_detail(included, plan, config),
         _genai(included, plan, config),
         token_sheet,
-        *([gsu_result.sheet] if gsu_result is not None else []),
+        *(gsu_result.sheets if gsu_result is not None else []),
         _independent(main, plan),
         _daily_trend(included, plan),
         _movers(included, plan, config, biggest, anomaly_frame),
@@ -1266,7 +1311,7 @@ def build_report(
         _allocation_audit(included, plan),
         _data_sheet(facts, plan, config),
     ]
-    subject, stem = _subject(plan, config, provisional)
+    subject, stem = _subject(plan, config, provisional, bool(data_check and data_check["failed"]))
     grand_totals = {p.label: _sum(included, p) for p in plan.periods}
     return Report(
         plan=plan,
@@ -1289,5 +1334,6 @@ def build_report(
             "gsu": gsu_result,
             "biggest_changes": biggest,
             "anomalies": anomaly_frame,
+            "data_check": data_check,
         },
     )

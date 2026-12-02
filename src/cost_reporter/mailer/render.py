@@ -270,16 +270,17 @@ def _gsu_html(report) -> str:
     parts.append(_simple_table(["Item", "Value"], [[k, v] for k, v in result.summary], {1}))
     if len(result.actuals) > 1:
         rows = []
+        several = "Model" in result.actuals.columns and result.actuals["Model"].nunique() > 1
         for record in result.actuals.to_dict("records"):
             saving = record.get("GSU saving (negative = overspend)")
             util = record.get("Utilisation")
             rows.append(
                 [
-                    record["Period"],
+                    f"{record['Model']}, {record['Period']}" if several else record["Period"],
                     "" if util is None or pd.isna(util) else f"{util:.1%}",
                     format_inr(record["GSU cost"]),
                     "" if saving is None or pd.isna(saving) else format_inr(saving),
-                    "" if record.get("Shared cost (estimate)") is None else format_inr(record["Shared cost (estimate)"]),
+                    "" if record.get("Shared cost (estimate)") is None or pd.isna(record.get("Shared cost (estimate)")) else format_inr(record["Shared cost (estimate)"]),
                 ]
             )
         parts.append("<p></p>")
@@ -405,7 +406,10 @@ def summary_subject(report) -> str:
     else:
         label = current.label[len("Week "):] if current.label.startswith("Week ") else current.label
         subject = f"{email.summary_weekly_subject} | {label}"
-    if report.provisional:
+    check = report.extra.get("data_check")
+    if check and check.get("failed"):
+        subject += " | Data check failed"
+    elif report.provisional:
         subject += " | Provisional"
     return subject
 

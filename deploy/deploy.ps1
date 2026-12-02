@@ -14,8 +14,11 @@ param(
     [string]$ConfigPrefix = "config",
     [string]$EmailSecret = "cost-reporter-email",
     [string]$HistoryDataset = "finops_reporting",
+    [string]$AlertEmail = "",
+    [string]$NotificationChannel = "",
     [switch]$SkipIam,
     [switch]$SkipScheduler,
+    [switch]$SkipAlerts,
     [switch]$DryRun
 )
 
@@ -51,6 +54,14 @@ function Test-Cli {
     if ($DryRun) { return $false }
     & $Exe @Arguments *> $null
     return ($LASTEXITCODE -eq 0)
+}
+
+function Get-CliValue {
+    param([string]$Exe, [string[]]$Arguments)
+    if ($DryRun) { return "" }
+    $output = & $Exe @Arguments 2> $null
+    if ($LASTEXITCODE -ne 0 -or -not $output) { return "" }
+    return (@($output)[0]).ToString().Trim()
 }
 
 Invoke-Cli "Enable required APIs" "gcloud" @(
@@ -181,6 +192,57 @@ if (-not $SkipScheduler) {
         Invoke-Cli "Update scheduler $schedulerName" "gcloud" (@("scheduler", "jobs", "update", "http", $schedulerName) + $common) | Out-Null
     } else {
         Invoke-Cli "Create scheduler $schedulerName" "gcloud" (@("scheduler", "jobs", "create", "http", $schedulerName) + $common) | Out-Null
+    }
+}
+
+if (-not $SkipAlerts) {
+    $channel = $NotificationChannel
+    if (-not $channel -and $AlertEmail) {
+        $channel = Get-CliValue "gcloud" @(
+            "beta", "monitoring", "channels", "list", "--project", $ProjectId,
+            "--filter", "type=`"email`" AND labels.email_address=`"$AlertEmail`"",
+            "--format", "value(name)"
+        )
+        if (-not $channel) {
+            Invoke-Cli "Create the email notification channel for $AlertEmail" "gcloud" @(
+                "beta", "monitoring", "channels", "create", "--project", $ProjectId,
+                "--display-name", "Cost reporter alerts", "--type", "email",
+                "--channel-labels", "email_address=$AlertEmail"
+            ) -AllowFailure | Out-Null
+            $channel = Get-CliValue "gcloud" @(
+                "beta", "monitoring", "channels", "list", "--project", $ProjectId,
+                "--filter", "type=`"email`" AND labels.email_address=`"$AlertEmail`"",
+                "--format", "value(name)"
+            )
+        }
+        if ($DryRun -and -not $channel) { $channel = "projects/$ProjectId/notificationChannels/CHANNEL_ID" }
+    }
+    if (-not $channel) {
+        Write-Warning "Alerts skipped: pass -AlertEmail you@company.com, or -NotificationChannel projects/$ProjectId/notificationChannels/ID, to create the two alert policies."
+    } else {
+        foreach ($file in @("job_failed.json", "no_successful_run.json")) {
+            $template = Get-Content -Raw -Encoding UTF8 (Join-Path $PSScriptRoot "alerts\$file")
+            $policyJson = $template.Replace("__JOB_NAME__", $JobName).Replace("__CHANNEL__", $channel)
+            $policyFile = Join-Path ([System.IO.Path]::GetTempPath()) "cost-reporter-$file"
+            [System.IO.File]::WriteAllText($policyFile, $policyJson, (New-Object System.Text.UTF8Encoding $false))
+            $displayName = ($policyJson | ConvertFrom-Json).displayName
+            $existing = Get-CliValue "gcloud" @(
+                "alpha", "monitoring", "policies", "list", "--project", $ProjectId,
+                "--filter", "displayName=`"$displayName`"", "--format", "value(name)"
+            )
+            if ($existing) {
+                $ok = Invoke-Cli "Update alert policy '$displayName'" "gcloud" @(
+                    "alpha", "monitoring", "policies", "update", $existing, "--project", $ProjectId, "--policy-from-file", $policyFile
+                ) -AllowFailure
+            } else {
+                $ok = Invoke-Cli "Create alert policy '$displayName'" "gcloud" @(
+                    "alpha", "monitoring", "policies", "create", "--project", $ProjectId, "--policy-from-file", $policyFile
+                ) -AllowFailure
+            }
+            if (-not $ok) {
+                Write-Warning "Could not create '$displayName' with gcloud alpha. Create it in Monitoring, Alerting, Create policy, using the PromQL query in deploy\alerts\$file (replace __JOB_NAME__ with $JobName)."
+            }
+        }
     }
 }
 

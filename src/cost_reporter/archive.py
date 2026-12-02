@@ -31,7 +31,7 @@ def prepare_files(report, workbook: Path, output_dir: Path, sent: dict[str, bool
 
     gsu_result = report.extra.get("gsu")
     if gsu_result is not None and getattr(gsu_result, "sheet", None) is not None:
-        gsu_path = write_sheets(staging / f"GSU_Economics_{day:%Y-%m-%d}.xlsx", [gsu_result.sheet])
+        gsu_path = write_sheets(staging / f"GSU_Economics_{day:%Y-%m-%d}.xlsx", gsu_result.sheets)
         files[gsu_path.name] = gsu_path
         hourly = getattr(gsu_result, "hourly", None)
         if getattr(gsu_result, "available", False) and hourly is not None and len(hourly):

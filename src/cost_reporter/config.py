@@ -27,6 +27,7 @@ CONFIG_FILES = (
     "project_display_names.yaml",
     "rules.yaml",
 )
+OPTIONAL_CONFIG_FILES = ("gsu_orders.yaml",)
 
 COST_MEASURES = {
     "cost_at_effective_price_default": "cost_eff_default",
@@ -181,6 +182,29 @@ class GsuConfig:
     confirmed_shared_min_share: float = 0.01
     fallback_gsus: float = 6.0
     fallback_tokens_per_second_per_gsu: float = 675.0
+    auto_detect: bool = True
+    auto_weights: bool = True
+    weight_change_flag: float = 0.2
+    model_aliases: dict = field(default_factory=dict)
+    change_compare_days: int = 7
+    history_days: int = 120
+    renewal_warning_days: int = 30
+    term_prices: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class GsuOrder:
+    order: str
+    model: str
+    region: str
+    gsus: float
+    term: str
+    start: object
+    end: object
+    price_per_gsu_day: float | None = None
+
+    def active_on(self, day) -> bool:
+        return self.start <= day < self.end
 
 
 @dataclass
@@ -192,6 +216,9 @@ class Thresholds:
     top_n: int = 25
     max_data_rows: int = 400000
     token_spike_min_tokens: float = 50_000_000.0
+    data_check_min_ratio: float = 0.5
+    data_check_days: int = 7
+    tieout_max_difference: float = 1000.0
 
 
 @dataclass
@@ -258,6 +285,8 @@ class AppConfig:
     split_rules: list[SplitRule] = field(default_factory=list)
     default_owner: DefaultOwnerRule | None = None
     schedule_timezone: str = "Asia/Kolkata"
+    gsu_orders: list[GsuOrder] = field(default_factory=list)
+    gsu_orders_loaded: bool = False
 
     @property
     def time_basis(self) -> str:
@@ -312,7 +341,7 @@ def _read_yaml(path: Path) -> Any:
     with path.open("r", encoding="utf-8") as handle:
         try:
             return yaml.safe_load(handle)
-        except yaml.YAMLError as exc:
+        except (yaml.YAMLError, ValueError) as exc:
             raise ConfigError(f"{path.name} is not valid YAML: {exc}") from exc
 
 
@@ -463,8 +492,77 @@ def _download_gcs_dir(uri: str) -> Path:
         blob_name = f"{prefix}/{name}" if prefix else name
         blob = bucket.blob(blob_name)
         blob.download_to_filename(str(target / name))
+    for name in OPTIONAL_CONFIG_FILES:
+        blob_name = f"{prefix}/{name}" if prefix else name
+        blob = bucket.blob(blob_name)
+        if blob.exists():
+            blob.download_to_filename(str(target / name))
+        else:
+            log.info("Optional configuration file %s is not in %s", name, uri)
     log.info("Configuration downloaded from %s", uri)
     return target
+
+
+def _parse_date(value: Any):
+    if hasattr(value, "year") and not isinstance(value, datetime):
+        return value
+    if isinstance(value, datetime):
+        return value.date()
+    return datetime.strptime(str(value).strip(), "%Y-%m-%d").date()
+
+
+def parse_gsu_orders(raw: Any, errors: list[str]) -> list[GsuOrder]:
+    if raw is None:
+        return []
+    entries = raw.get("orders") if isinstance(raw, dict) else raw
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        errors.append("gsu_orders.yaml: expected a list of orders under 'orders:'")
+        return []
+    orders: list[GsuOrder] = []
+    for index, spec in enumerate(entries, start=1):
+        where = f"gsu_orders.yaml order {index}"
+        if not isinstance(spec, dict):
+            errors.append(f"{where}: each order must be a mapping")
+            continue
+        missing = [key for key in ("order", "model", "region", "gsus", "start", "end") if spec.get(key) in (None, "")]
+        if missing:
+            errors.append(f"{where}: missing {', '.join(missing)}")
+            continue
+        try:
+            start = _parse_date(spec["start"])
+            end = _parse_date(spec["end"])
+        except ValueError:
+            errors.append(f"{where}: start and end must be dates in YYYY-MM-DD format")
+            continue
+        if end <= start:
+            errors.append(f"{where}: end must be after start")
+            continue
+        try:
+            gsus = float(spec["gsus"])
+        except (TypeError, ValueError):
+            errors.append(f"{where}: gsus must be a number")
+            continue
+        price = spec.get("price_per_gsu_day")
+        try:
+            price = float(price) if price not in (None, "") else None
+        except (TypeError, ValueError):
+            errors.append(f"{where}: price_per_gsu_day must be a number")
+            continue
+        orders.append(
+            GsuOrder(
+                order=str(spec["order"]).strip(),
+                model=str(spec["model"]).strip(),
+                region=str(spec["region"]).strip(),
+                gsus=gsus,
+                term=str(spec.get("term") or "").strip(),
+                start=start,
+                end=end,
+                price_per_gsu_day=price,
+            )
+        )
+    return orders
 
 
 def load_config(location: str | None = None) -> AppConfig:
@@ -474,8 +572,11 @@ def load_config(location: str | None = None) -> AppConfig:
         raise ConfigError(f"Configuration directory not found: {directory}")
 
     raw_files = {name: _read_yaml(directory / name) for name in CONFIG_FILES}
+    optional_present = [name for name in OPTIONAL_CONFIG_FILES if (directory / name).exists()]
+    for name in optional_present:
+        raw_files[name] = _read_yaml(directory / name)
     digest = hashlib.sha256()
-    for name in CONFIG_FILES:
+    for name in (*CONFIG_FILES, *optional_present):
         digest.update((directory / name).read_bytes())
 
     errors: list[str] = []
@@ -702,7 +803,24 @@ def load_config(location: str | None = None) -> AppConfig:
             )
 
     gsu_raw = report.get("gsu") or {}
+    unknown_gsu = sorted(k for k in gsu_raw if k not in GsuConfig.__dataclass_fields__)
+    if unknown_gsu:
+        errors.append(f"report.yaml: unknown gsu settings {unknown_gsu}")
     gsu = GsuConfig(**{k: v for k, v in gsu_raw.items() if k in GsuConfig.__dataclass_fields__ and k != "token_weights"})
+    if not isinstance(gsu.model_aliases, dict):
+        errors.append("report.yaml: gsu.model_aliases must map a Cloud Monitoring model id to a billing model name")
+        gsu.model_aliases = {}
+    gsu.model_aliases = {str(k).strip(): str(v).strip() for k, v in gsu.model_aliases.items()}
+    term_prices: dict[str, float] = {}
+    for term, price in (gsu.term_prices or {}).items() if isinstance(gsu.term_prices, dict) else []:
+        try:
+            term_prices[str(term).strip()] = float(price)
+        except (TypeError, ValueError):
+            errors.append(f"report.yaml: gsu.term_prices.{term} must be a number (INR per GSU per day)")
+    if not isinstance(gsu.term_prices, dict):
+        errors.append("report.yaml: gsu.term_prices must map a term, for example '1 year', to INR per GSU per day")
+    gsu.term_prices = term_prices
+    gsu_orders = parse_gsu_orders(raw_files.get("gsu_orders.yaml"), errors)
     weights = dict(DEFAULT_TOKEN_WEIGHTS)
     for key, value in (gsu_raw.get("token_weights") or {}).items():
         if key not in DEFAULT_TOKEN_WEIGHTS:
@@ -767,4 +885,6 @@ def load_config(location: str | None = None) -> AppConfig:
         split_rules=split_rules,
         default_owner=default_owner,
         gsu=gsu,
+        gsu_orders=gsu_orders,
+        gsu_orders_loaded="gsu_orders.yaml" in optional_present,
     )

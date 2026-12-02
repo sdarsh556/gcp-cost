@@ -1,0 +1,22 @@
+{
+  "displayName": "Cost reporter: no successful run in 25 hours",
+  "documentation": {
+    "content": "The Cloud Run job __JOB_NAME__ has not completed a successful execution in the last 25 hours. The job runs at 08:00 IST, so this alert fires at about 09:00 IST when the day's run did not happen or did not succeed. Check that the Cloud Scheduler job __JOB_NAME__-daily is enabled and look at the job's executions.",
+    "mimeType": "text/markdown"
+  },
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "No successful execution of __JOB_NAME__",
+      "conditionPrometheusQueryLanguage": {
+        "query": "absent_over_time(run_googleapis_com:job_completed_execution_count{monitored_resource=\"cloud_run_job\",job_name=\"__JOB_NAME__\",result=\"succeeded\"}[25h])",
+        "duration": "0s",
+        "evaluationInterval": "300s"
+      }
+    }
+  ],
+  "alertStrategy": {
+    "autoClose": "86400s"
+  },
+  "notificationChannels": ["__CHANNEL__"]
+}

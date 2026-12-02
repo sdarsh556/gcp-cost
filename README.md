@@ -73,7 +73,7 @@ gs://<bucket>/<prefix>/2026/11/21/
 |---|---|
 | `GCP_Cost_Report_..._<type>.xlsx` | Workbook as attached to the email |
 | `GCP_Cost_Report_..._<type>_full.xlsx` | Full workbook including the Data sheet |
-| `GSU_Economics_<date>.xlsx` | The GSU Economics sheet on its own |
+| `GSU_Economics_<date>.xlsx` | The GSU Economics and GSU Orders and Changes sheets on their own |
 | `gsu_hourly_<date>.csv` | Hourly GSU figures |
 | `management_view.csv` | Management View with % change |
 | `email_main.html`, `email_summary.html` | The email bodies as sent (the summary email only on weekly and monthly runs) |
@@ -107,12 +107,19 @@ The run fails if the attributed total does not equal the regular usage total.
 
 **Billed tokens** come from the billing export. Gemini token SKUs bill in unit `requests` with pricing unit `count`; the usage amount is the token count. "Caching Storage" SKUs are a storage charge and are reported separately. Tokens served by the GSUs never appear in billing.
 
-**GSU economics** combines billing with Cloud Monitoring (`consumed_token_throughput`, `dedicated_token_limit`, `dedicated_gsu_limit`, `token_count`) for the model, region and project in the `gsu` section of `report.yaml`:
+**GSU economics** combines billing with Cloud Monitoring (`consumed_token_throughput`, `dedicated_token_limit`, `dedicated_gsu_limit`, `token_count`, `character_count`) in the project `gsu.project`:
 
-- **Units:** Monitoring measures GSU usage in burndown-adjusted units (6 GSUs = 4,050 units per second). Billed tokens are converted with `gsu.token_weights` (input 1, cached input 0.1, output 6) and a calibration factor, shown on the sheet.
-- **Pay-as-you-go price per unit:** billed pay-as-you-go cost for the model divided by Monitoring's spillover plus shared units.
-- **GSU saving:** GSU-served units at that price, minus the GSU cost. Negative means the GSUs cost more than pay-as-you-go would have.
-- **Scenarios:** every minute of the period is replayed with 0 to 10 GSUs. Shared traffic stays pay-as-you-go, with a variant where it uses the GSUs.
+- **Models are detected, not configured.** Every run reads `dedicated_gsu_limit` for all models and regions in the project. Each model and region with GSUs on any day of the period, or with an active order in `gsu_orders.yaml`, gets its own section on the GSU Economics sheet, plus a combined overview. A move from gemini-3.5-flash to gemini-3.5-flash-lite, or both at once during a changeover, needs no config change. `gsu.model_id` and `gsu.location` are only a fallback when nothing is detected, and `gsu.auto_detect: false` fixes the analysis to them.
+- **Billed traffic per model:** each billing SKU is assigned to a model from the model name in the SKU, so "Gemini 3.5 Flash" and "Gemini 3.5 Flash Lite" never mix. If a Monitoring model id and the SKU name ever differ, map them with `gsu.model_aliases`.
+- **GSU fee:** taken from billing (the `gsu` central line). The fee SKUs name the term, not the model, so on a day when two models have GSUs the fee is split by GSU-hours from Monitoring. The term ("3 months", "1 year") is read from the SKU name.
+- **Units and weights:** Monitoring measures GSU usage in burndown-adjusted units. The weights per token type are calculated per model from Monitoring every run (from `character_count` by token type when available, otherwise fitted from throughput and token counts). `gsu.token_weights` is the fallback, and a flag appears when a calculated weight differs from it by more than `gsu.weight_change_flag` (20%).
+- **Pay-as-you-go price per unit:** billed pay-as-you-go cost for the model in the GSU region divided by Monitoring's spillover plus shared units.
+- **GSU saving:** GSU-served units at that price, minus the GSU cost. Negative means the GSUs cost more than pay-as-you-go would have. A second value, raw GSU-served tokens by type times each type's billed price, does not depend on the weights and should be close to the first.
+- **Scenarios:** every minute of the period is replayed with 0 to 10 GSUs. Shared traffic stays pay-as-you-go, with a variant where it uses the GSUs. Extra columns price the GSUs at other terms when a price is known, from `gsu.term_prices`, `price_per_gsu_day` in `gsu_orders.yaml`, or a term seen in billing. For a model that held GSUs for part of the period, only those days are replayed.
+
+**GSU orders (`gsu_orders.yaml`, optional):** neither billing nor Monitoring records an order's term or end date, so keep this file in the config folder and update it when you place, renew or cancel an order. Each run uses it for the commitment end, the renewal countdown (a flag 30 days before an order ends, `gsu.renewal_warning_days`) and a daily cross-check of GSUs billed, GSUs in Monitoring and GSUs ordered. If the file is missing, costs and verdicts are unchanged; only terms, end dates and the cross-check are left out.
+
+**Changes in GSU count or model** are on the GSU Orders and Changes sheet. Each change gets a before-and-after table of up to 7 days each side (`gsu.change_compare_days`): GSU fee, pay-as-you-go cost and total per day, tokens per day, cost per 1M tokens, utilisation, spillover and shared. For a count change, the later days are also replayed minute by minute with the old count, which separates the effect of the change from demand growth. Daily GSU figures are saved in `finops_reporting.gsu_daily`, so changes older than the current month are found too (120 days, `gsu.history_days`).
 
 **Shared traffic** (requests that never use the GSUs) is attributed to portfolio and team from the hourly billing labels:
 
@@ -128,9 +135,11 @@ The job's service account needs `roles/monitoring.viewer` on the GSU project. `d
 
 - **Billing days** use Pacific time (`timezone: America/Los_Angeles`), the same days as the billing console. The run date follows `schedule_timezone: Asia/Kolkata`, so a run at 08:00 IST on the 22nd reports Pacific 20th. To tie out with the console, set its Savings filter to negotiated savings only; the Reconciliation sheet shows the comparison.
 - **Email settings** come from the Secret Manager secret `cost-reporter-email`, mounted as the environment variable `EMAIL_SETTINGS`. It uses `KEY=VALUE` lines (comments with `#` allowed; a JSON object also works). Allowed keys: `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY` (ssl, starttls or none), `SMTP_VERIFY_TLS`, `SMTP_CA_FILE`, `SMTP_LOGIN`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_TIMEOUT_SECONDS`, `SENDER_EMAIL`, `EMAIL_TO`, `EMAIL_CC`, `EMAIL_FAILURE_TO` (lists separated by commas), `EMAIL_SUBJECT_PREFIX`, `EMAIL_ENABLED`. Any key present overrides the `email` section of `report.yaml`. Add a new secret version to change recipients or SMTP settings; the next run uses it.
-- **Config files** are read from `gs://il-gcp-gcs-cost-automation-center/config` (`CONFIG_DIR`) at every run. Upload all seven YAML files there; edit one and the next run picks it up. Check an edit before the next run with `python -m cost_reporter validate-config --config gs://il-gcp-gcs-cost-automation-center/config`.
+- **Config files** are read from `gs://il-gcp-gcs-cost-automation-center/config` (`CONFIG_DIR`) at every run. Upload all seven YAML files there, plus the optional `gsu_orders.yaml`; edit one and the next run picks it up. Check an edit before the next run with `python -m cost_reporter validate-config --config gs://il-gcp-gcs-cost-automation-center/config`.
 - **Run history** lives in `il-gcp-prj-billing-center.finops_reporting`. Create the dataset once; the job creates its tables.
 - **Scheduled runs** pass `run --scheduled`. Only scheduled runs are protected against sending the same email twice, so a manual run never stops the 08:00 email.
+- **Data check:** if the report day's total is below 50% of the average of the previous 7 days (`thresholds.data_check_min_ratio`, `thresholds.data_check_days`), the subject ends with "Data check failed" and the first point to review explains why. This catches a partly loaded billing export.
+- **Console tie-out:** if the report total differs from the console basis by more than ₹1,000 (`thresholds.tieout_max_difference`), a point to review says so.
 
 ## Configuration files (`config/`)
 
@@ -143,6 +152,7 @@ The job's service account needs `roles/monitoring.viewer` on the GSU project. `d
 | `env_values.yaml` | Env value synonyms, for example production and prd mean prod. |
 | `rules.yaml` | Central lines, unlabelled reassignments and labelled line-item overrides. |
 | `report.yaml` | Billing table, schedule, timezone, cost measure, thresholds, email and run history. |
+| `gsu_orders.yaml` | Optional. GSU orders: order number, model, region, GSUs, term, start, end and an optional price per GSU per day. |
 
 When a new project appears, the workbook lists it under UNMAPPED PROJECTS. The Label Quality sheet shows the exact line to add to `project_owners.yaml`.
 
@@ -252,6 +262,7 @@ The script `deploy\deploy.ps1` does the following:
 - builds the image with Cloud Build
 - deploys the Cloud Run Job in `il-gcp-prj-aiagentspace-ss`
 - creates the 08:00 IST scheduler
+- creates two Cloud Monitoring alert policies: a failed job execution, and no successful execution in 25 hours (about 09:00 IST when the day's run did not happen)
 
 Preview the commands first:
 
@@ -268,6 +279,9 @@ Optional parameters:
 - `-ReportBucket <bucket>` archives workbooks. Also set `output.gcs_uri` in `report.yaml`.
 - `-SmtpPasswordSecret <secret>` uses a password from Secret Manager.
 - `-Network <vpc> -Subnet <subnet>` is for when the relay is only reachable over a private route.
+- `-AlertEmail <address>` creates (or reuses) an email notification channel for the alerts. `-NotificationChannel projects/<project>/notificationChannels/<id>` uses an existing channel instead. Without either, the alerts are skipped with a warning. `-SkipAlerts` skips them.
+
+The alert policies use `gcloud alpha monitoring policies`. If that component is not installed, the script prints a warning; create the policies in Monitoring, Alerting, Create policy, with the PromQL query in `deploy\alerts\*.json`. The "no successful run" alert fires straight away if the job has never run, so run the job once after deploying.
 
 If the dataset grant on `il-gcp-prj-billing-center` fails, grant BigQuery Data Viewer to `sa-gcp-cost-reporter@il-gcp-prj-aiagentspace-ss.iam.gserviceaccount.com` from the dataset's Sharing settings.
 
@@ -283,6 +297,8 @@ With `history.enabled`, each run records itself in `il-gcp-prj-aiagentspace-ss.f
 
 - `run_log`: one row per run
 - `daily_totals`: the run's daily totals
+- `gsu_hours` and `gsu_daily`: hourly and daily GSU figures by model, kept beyond Cloud Monitoring's 6 weeks and used for the change analysis
+- `email_log`: one row per email sent
 
 History is used for three things:
 
@@ -314,7 +330,8 @@ Each email is also recorded on its own in `email_log`, so a retry after a partia
 | BIU Labels | Label-wise distribution for the BIU projects only |
 | GenAI Usage | Tokens and cost by owner, model and token type, plus main project by portfolio, team and env |
 | Token Analysis | Billed (pay-as-you-go) tokens: main project by owner, all projects by owner, period comparisons, portfolio/team/env/application drill-down, daily trend, model and tier mix, unit economics, movers, spikes, caching storage cost |
-| GSU Economics | GSU utilisation, cost against pay-as-you-go, break-even, scenarios for 0 to 10 GSUs, value of each GSU, hour-of-day profile, daily economics, shared traffic by portfolio and team, traffic outside the GSU region, calibration |
+| GSU Economics | Overview by model and region, then for each model: utilisation, cost against pay-as-you-go, break-even, scenarios for 0 to 10 GSUs (and at other terms), value of each GSU, hour-of-day profile, daily economics, shared traffic by portfolio and team, traffic outside the GSU region, weights and calibration |
+| GSU Orders and Changes | Orders from `gsu_orders.yaml` with status and days left, GSU fee by term, daily cross-check of billing, Monitoring and orders, and a before-and-after table for each change in GSU count or model |
 | Independent Labels | Labels outside the portfolio hierarchy, such as data_type |
 | Daily Trend | Daily cost by owner and by service, with a chart |
 | Movers and Anomalies | Largest changes, spikes against the 7-day average, first-seen items |
