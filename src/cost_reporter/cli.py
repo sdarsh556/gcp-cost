@@ -97,6 +97,15 @@ def _cmd_run(args, config) -> int:
         run_date = args.report_date + timedelta(days=config.lag_days)
     else:
         run_date = args.run_date or today_in(config)
+    log.info("Configuration: %s (version %s)", config.source, config.fingerprint)
+    log.info(
+        "Email settings from %s: sender %s, %d recipient(s)",
+        config.email.source,
+        config.email.sender or "(empty)",
+        len(config.email.to) + len(config.email.cc),
+    )
+    if not os.environ.get("EMAIL_SETTINGS") and any(name in os.environ for name in ("CONFIG_SECRET", "EMAIL_SECRET", "SMTP_SETTINGS")):
+        log.warning("A secret is mounted under another variable name; the email settings secret must be mounted as EMAIL_SETTINGS")
     try:
         result = execute_run(
             config,
