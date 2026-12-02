@@ -54,6 +54,10 @@ unlabelled_reassignments:
     services: [Cloud Pub/Sub, Pub/Sub]
     owner: Steve Dsouza
 
+  - id: cloud_scheduler
+    services: [Cloud Scheduler]
+    owner: Sachin Thakkar
+
 unlabelled_splits:
   - id: networking
     services: [Networking]

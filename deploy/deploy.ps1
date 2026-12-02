@@ -10,8 +10,10 @@ param(
     [string]$TimeZone = "Asia/Kolkata",
     [string]$Network = "",
     [string]$Subnet = "",
-    [string]$ReportBucket = "",
-    [string]$SmtpPasswordSecret = "",
+    [string]$ReportBucket = "il-gcp-gcs-cost-automation-center",
+    [string]$ConfigPrefix = "config",
+    [string]$EmailSecret = "cost-reporter-email",
+    [string]$HistoryDataset = "finops_reporting",
     [switch]$SkipIam,
     [switch]$SkipScheduler,
     [switch]$DryRun
@@ -89,20 +91,38 @@ if (-not $SkipIam) {
         Write-Warning "Grant BigQuery Data Viewer on $BillingProject.$BillingDataset to $runtimeSa from the BigQuery console (dataset Sharing, Permissions)."
     }
 
+    $historyGranted = Invoke-Cli "Grant write access on the history dataset" "bq" @(
+        "add-iam-policy-binding",
+        "--member=serviceAccount:$runtimeSa",
+        "--role=roles/bigquery.dataEditor",
+        "$($BillingProject):$HistoryDataset"
+    ) -AllowFailure
+    if (-not $historyGranted) {
+        Write-Warning "Create $BillingProject.$HistoryDataset if it does not exist, then grant BigQuery Data Editor on it to $runtimeSa from the BigQuery console."
+    }
+
     if ($ReportBucket) {
-        Invoke-Cli "Grant object access on gs://$ReportBucket" "gcloud" @(
+        Invoke-Cli "Grant object access on gs://$ReportBucket (archives and the config folder)" "gcloud" @(
             "storage", "buckets", "add-iam-policy-binding", "gs://$ReportBucket",
             "--member", "serviceAccount:$runtimeSa", "--role", "roles/storage.objectAdmin"
         ) | Out-Null
     }
 
-    if ($SmtpPasswordSecret) {
-        Invoke-Cli "Grant access to secret $SmtpPasswordSecret" "gcloud" @(
-            "secrets", "add-iam-policy-binding", $SmtpPasswordSecret,
+    if ($EmailSecret) {
+        $secretGranted = Invoke-Cli "Grant access to secret $EmailSecret" "gcloud" @(
+            "secrets", "add-iam-policy-binding", $EmailSecret,
             "--member", "serviceAccount:$runtimeSa", "--role", "roles/secretmanager.secretAccessor",
             "--project", $ProjectId
-        ) | Out-Null
+        ) -AllowFailure
+        if (-not $secretGranted) {
+            Write-Warning "Create the secret $EmailSecret in $ProjectId first (see README), then run this script again."
+        }
     }
+}
+
+$configDir = "/app/config"
+if ($ReportBucket -and $ConfigPrefix) {
+    $configDir = "gs://$ReportBucket/$ConfigPrefix"
 }
 
 $deployArgs = @(
@@ -115,11 +135,11 @@ $deployArgs = @(
     "--cpu", "1",
     "--task-timeout", "1800s",
     "--max-retries", "1",
-    "--set-env-vars", "CONFIG_DIR=/app/config,OUTPUT_DIR=/tmp/output,LOG_LEVEL=INFO",
+    "--set-env-vars", "CONFIG_DIR=$configDir,OUTPUT_DIR=/tmp/output,LOG_LEVEL=INFO",
     "--quiet"
 )
-if ($SmtpPasswordSecret) {
-    $deployArgs += @("--set-secrets", "SMTP_PASSWORD=$($SmtpPasswordSecret):latest")
+if ($EmailSecret) {
+    $deployArgs += @("--set-secrets", "EMAIL_SETTINGS=$($EmailSecret):latest")
 }
 if ($Network -and $Subnet) {
     $deployArgs += @("--network", $Network, "--subnet", $Subnet, "--vpc-egress", "private-ranges-only")
@@ -127,11 +147,17 @@ if ($Network -and $Subnet) {
 Invoke-Cli "Build and deploy the Cloud Run job" "gcloud" $deployArgs | Out-Null
 
 if (-not $SkipScheduler) {
-    Invoke-Cli "Allow the scheduler account to start the job" "gcloud" @(
-        "run", "jobs", "add-iam-policy-binding", $JobName,
-        "--region", $Region, "--project", $ProjectId,
-        "--member", "serviceAccount:$schedulerSa", "--role", "roles/run.invoker"
-    ) | Out-Null
+    foreach ($role in @("roles/run.invoker", "roles/run.jobsExecutorWithOverrides")) {
+        Invoke-Cli "Allow the scheduler account to start the job ($role)" "gcloud" @(
+            "run", "jobs", "add-iam-policy-binding", $JobName,
+            "--region", $Region, "--project", $ProjectId,
+            "--member", "serviceAccount:$schedulerSa", "--role", $role
+        ) | Out-Null
+    }
+
+    $bodyFile = Join-Path ([System.IO.Path]::GetTempPath()) "cost-reporter-scheduler-body.json"
+    $body = '{"overrides":{"containerOverrides":[{"args":["run","--scheduled"]}]}}'
+    [System.IO.File]::WriteAllText($bodyFile, $body, (New-Object System.Text.UTF8Encoding $false))
 
     $schedulerName = "$JobName-daily"
     $uri = "https://run.googleapis.com/v2/projects/$ProjectId/locations/$Region/jobs/$($JobName):run"
@@ -142,9 +168,15 @@ if (-not $SkipScheduler) {
         "--time-zone", $TimeZone,
         "--uri", $uri,
         "--http-method", "POST",
+        "--message-body-from-file", $bodyFile,
         "--oauth-service-account-email", $schedulerSa,
         "--oauth-token-scope", "https://www.googleapis.com/auth/cloud-platform"
     )
+    if (Test-Cli "gcloud" @("scheduler", "jobs", "describe", $schedulerName, "--location", $Region, "--project", $ProjectId)) {
+        $common += @("--update-headers", "Content-Type=application/json")
+    } else {
+        $common += @("--headers", "Content-Type=application/json")
+    }
     if (Test-Cli "gcloud" @("scheduler", "jobs", "describe", $schedulerName, "--location", $Region, "--project", $ProjectId)) {
         Invoke-Cli "Update scheduler $schedulerName" "gcloud" (@("scheduler", "jobs", "update", "http", $schedulerName) + $common) | Out-Null
     } else {

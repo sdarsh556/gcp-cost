@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -34,6 +35,7 @@ COST_MEASURES = {
 }
 
 HIERARCHY_KEYS = ("portfolio", "application", "app_owner", "team", "env")
+EMAIL_SETTINGS_ENV = "EMAIL_SETTINGS"
 
 _TABLE_RE = re.compile(r"^[A-Za-z0-9_\-]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_\-]+$")
 _DATASET_RE = re.compile(r"^[A-Za-z0-9_\-]+\.[A-Za-z0-9_]+$")
@@ -121,6 +123,7 @@ class EmailConfig:
     ca_file: str = ""
     login: bool = True
     username: str = ""
+    password: str = ""
     sender: str = ""
     to: list[str] = field(default_factory=list)
     cc: list[str] = field(default_factory=list)
@@ -134,6 +137,7 @@ class EmailConfig:
     summary_monthly_subject: str = "GCP Monthly Cost Report"
     summary_include_footnote: bool = True
     timeout_seconds: int = 60
+    source: str = "report.yaml"
 
     def missing_fields(self) -> list[str]:
         missing = []
@@ -253,6 +257,15 @@ class AppConfig:
     changes: ChangesConfig = field(default_factory=ChangesConfig)
     split_rules: list[SplitRule] = field(default_factory=list)
     default_owner: DefaultOwnerRule | None = None
+    schedule_timezone: str = "Asia/Kolkata"
+
+    @property
+    def time_basis(self) -> str:
+        if self.timezone == "America/Los_Angeles":
+            return "Pacific time (the billing console's days)"
+        if self.timezone == "Asia/Kolkata":
+            return "IST days"
+        return f"{self.timezone} days"
 
     @property
     def label_projects(self) -> list[str]:
@@ -396,11 +409,13 @@ def load_config(location: str | None = None) -> AppConfig:
     if not main_project:
         errors.append("report.yaml: main_project is required")
 
-    timezone = str(report.get("timezone", "Asia/Kolkata"))
-    try:
-        ZoneInfo(timezone)
-    except (ZoneInfoNotFoundError, ValueError):
-        errors.append(f"report.yaml: unknown timezone {timezone!r} (install the tzdata package on Windows)")
+    timezone = str(report.get("timezone", "America/Los_Angeles"))
+    schedule_timezone = str(report.get("schedule_timezone", "Asia/Kolkata"))
+    for name, value in (("timezone", timezone), ("schedule_timezone", schedule_timezone)):
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            errors.append(f"report.yaml: unknown {name} {value!r} (install the tzdata package on Windows)")
 
     cost_measure = str(report.get("cost_measure", "cost_at_effective_price_default"))
     if cost_measure not in COST_MEASURES:
@@ -432,8 +447,26 @@ def load_config(location: str | None = None) -> AppConfig:
         else:
             errors.append(f"report.yaml: unknown setting changes.{name}")
 
-    email_raw = report.get("email") or {}
+    email_raw = dict(report.get("email") or {})
+    email_source = "report.yaml"
+    secret_payload = os.environ.get(EMAIL_SETTINGS_ENV, "").strip()
+    if secret_payload:
+        try:
+            overlay = json.loads(secret_payload)
+        except json.JSONDecodeError as exc:
+            overlay = None
+            errors.append(f"{EMAIL_SETTINGS_ENV}: not valid JSON ({exc.msg} at position {exc.pos})")
+        if overlay is not None:
+            if not isinstance(overlay, dict):
+                errors.append(f"{EMAIL_SETTINGS_ENV}: must be a JSON object")
+            else:
+                unknown = sorted(k for k in overlay if k not in EmailConfig.__dataclass_fields__)
+                if unknown:
+                    errors.append(f"{EMAIL_SETTINGS_ENV}: unknown keys {unknown}")
+                email_raw.update({k: v for k, v in overlay.items() if k in EmailConfig.__dataclass_fields__})
+                email_source = f"{EMAIL_SETTINGS_ENV} (Secret Manager)"
     email = EmailConfig(**{k: v for k, v in email_raw.items() if k in EmailConfig.__dataclass_fields__})
+    email.source = email_source
     email.to = _as_list(email.to)
     email.cc = _as_list(email.cc)
     email.failure_to = _as_list(email.failure_to)
@@ -623,6 +656,7 @@ def load_config(location: str | None = None) -> AppConfig:
         main_project=main_project,
         label_detail_projects=label_detail,
         timezone=timezone,
+        schedule_timezone=schedule_timezone,
         cost_measure=cost_measure,
         lag_days=int(schedule.get("lag_days", 2)),
         month_report_day=int(schedule.get("month_report_day", 2)),

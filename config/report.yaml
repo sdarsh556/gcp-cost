@@ -6,7 +6,8 @@ label_detail_projects:
   - il-gcp-prj-biu-uat
   - il-gcp-prj-biu-prod
 
-timezone: Asia/Kolkata
+timezone: America/Los_Angeles
+schedule_timezone: Asia/Kolkata
 cost_measure: cost_at_effective_price_default
 
 schedule:
@@ -79,7 +80,7 @@ email:
 
 history:
   enabled: true
-  dataset: il-gcp-prj-aiagentspace-ss.finops_reporting
+  dataset: il-gcp-prj-billing-center.finops_reporting
   location: asia-south1
 
 output:

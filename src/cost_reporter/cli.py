@@ -36,12 +36,17 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     run = sub.add_parser("run", parents=[common], help="Build the report and send it")
-    run.add_argument("--run-date", type=_date, help="Run date (default: today in the report timezone)")
+    run.add_argument("--run-date", type=_date, help="Run date (default: today in schedule_timezone, IST)")
     run.add_argument("--report-date", type=_date, help="Report day; the run date becomes this date plus the lag")
     run.add_argument("--type", choices=REPORT_TYPES, help="Force the report type instead of deriving it from the run date")
     run.add_argument("--no-email", action="store_true", help="Build the workbook without sending email")
     run.add_argument("--no-history", action="store_true", help="Do not read or write the BigQuery run history")
-    run.add_argument("--force-email", action="store_true", help="Send even if this report was already emailed")
+    run.add_argument("--force-email", action="store_true", help="On a scheduled run, send even if the scheduled email was already sent")
+    run.add_argument(
+        "--scheduled",
+        action="store_true",
+        help="Mark this as the Cloud Scheduler run. Only scheduled runs are protected against sending the same email twice; manual runs always send and never block the scheduled one.",
+    )
     run.add_argument("--day-boundary-tz", help="Override the day boundary timezone, for example UTC, for validation runs")
     run.add_argument("--output-dir", help="Folder for the workbook (default: OUTPUT_DIR or output.local_dir)")
     run.add_argument(
@@ -102,6 +107,7 @@ def _cmd_run(args, config) -> int:
             output_dir=args.output_dir,
             email_kinds=args.email,
             archive=args.archive,
+            scheduled=args.scheduled,
         )
     except Exception as exc:
         log.error("Run for %s failed: %s", run_date, exc)
@@ -154,13 +160,16 @@ def _cmd_validate(config) -> int:
     print(f"  Label sheet projects:     {', '.join(config.label_detail_projects) or 'none'}")
     print(f"  Central rules:            {', '.join(r.id for r in config.central_rules)}")
     print(f"  Reassignment rules:       {', '.join(r.id for r in config.reassign_rules)}")
-    print(f"  Day boundary:             {config.timezone}")
+    print(f"  Day boundary:             {config.timezone} ({config.time_basis})")
+    print(f"  Run date calendar:        {config.schedule_timezone}")
     print(f"  Cost measure:             {config.cost_measure}")
     missing = config.email.missing_fields()
     if config.email.enabled and missing:
-        print(f"  Email:                    enabled but incomplete, fill {', '.join(missing)}")
+        print(f"  Email:                    enabled but incomplete, fill {', '.join(missing)} (settings from {config.email.source})")
     else:
-        print(f"  Email:                    {'enabled' if config.email.enabled else 'disabled'}")
+        recipients = len(config.email.to) + len(config.email.cc)
+        status = "enabled" if config.email.enabled else "disabled"
+        print(f"  Email:                    {status}, {recipients} recipient(s), settings from {config.email.source}")
     print(f"  Run history:              {config.history.dataset if config.history.enabled else 'disabled'}")
     return 0
 

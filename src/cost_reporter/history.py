@@ -23,6 +23,8 @@ RUN_LOG_SCHEMA = [
     ("started_at", "TIMESTAMP"),
     ("finished_at", "TIMESTAMP"),
     ("message", "STRING"),
+    ("day_timezone", "STRING"),
+    ("trigger", "STRING"),
 ]
 
 DAILY_TOTALS_SCHEMA = [
@@ -56,7 +58,15 @@ EMAIL_LOG_SCHEMA = [
     ("subject", "STRING"),
     ("recipients", "INT64"),
     ("sent_at", "TIMESTAMP"),
+    ("trigger", "STRING"),
 ]
+
+TRIGGER_SCHEDULED = "scheduled"
+TRIGGER_MANUAL = "manual"
+
+
+class HistoryDatasetMissing(RuntimeError):
+    pass
 
 
 @dataclass
@@ -76,6 +86,7 @@ class HistoryStore:
         self.client = runner.client
         self.dataset = config.history.dataset
         self.location = config.history.location
+        self.day_timezone = config.timezone
 
     @property
     def run_log(self) -> str:
@@ -86,10 +97,15 @@ class HistoryStore:
         return f"{self.dataset}.daily_totals"
 
     def ensure(self) -> None:
+        from google.api_core.exceptions import NotFound
+
         bq = self._bigquery
-        dataset = bq.Dataset(self.dataset)
-        dataset.location = self.location
-        self.client.create_dataset(dataset, exists_ok=True)
+        try:
+            self.client.get_dataset(self.dataset)
+        except NotFound as exc:
+            raise HistoryDatasetMissing(
+                f"History dataset {self.dataset} does not exist. Create it, then grant the job's service account BigQuery Data Editor on it."
+            ) from exc
         for table_id, schema in (
             (self.run_log, RUN_LOG_SCHEMA),
             (self.daily_totals, DAILY_TOTALS_SCHEMA),
@@ -135,22 +151,23 @@ class HistoryStore:
         sql = f"""
 SELECT COUNT(*) AS sent
 FROM `{self.email_log}`
-WHERE run_date = @run_date AND report_type = @report_type AND email_kind = @kind
+WHERE run_date = @run_date AND report_type = @report_type AND email_kind = @kind AND `trigger` = @trigger
 """
-        frame = self.runner.query_df("history_already_sent", sql, {"run_date": run_date, "report_type": report_type, "kind": kind})
-        if bool(len(frame)) and int(frame.iloc[0]["sent"]) > 0:
-            return True
-        if kind != "main":
-            return False
-        sql = f"""
-SELECT COUNT(*) AS sent
-FROM `{self.run_log}`
-WHERE run_date = @run_date AND report_type = @report_type AND email_sent
-"""
-        frame = self.runner.query_df("history_already_sent_legacy", sql, {"run_date": run_date, "report_type": report_type})
+        params = {"run_date": run_date, "report_type": report_type, "kind": kind, "trigger": TRIGGER_SCHEDULED}
+        frame = self.runner.query_df("history_already_sent", sql, params)
         return bool(len(frame)) and int(frame.iloc[0]["sent"]) > 0
 
-    def record_email(self, run_id: str, run_date: date, report_type: str, kind: str, subject: str, recipients: int, sent_at: datetime) -> None:
+    def record_email(
+        self,
+        run_id: str,
+        run_date: date,
+        report_type: str,
+        kind: str,
+        subject: str,
+        recipients: int,
+        sent_at: datetime,
+        trigger: str = TRIGGER_MANUAL,
+    ) -> None:
         bq = self._bigquery
         row = {
             "run_id": run_id,
@@ -160,6 +177,7 @@ WHERE run_date = @run_date AND report_type = @report_type AND email_sent
             "subject": subject,
             "recipients": int(recipients),
             "sent_at": sent_at.isoformat(),
+            "trigger": trigger,
         }
         job_config = bq.LoadJobConfig(
             schema=[bq.SchemaField(name, kind_) for name, kind_ in EMAIL_LOG_SCHEMA],
@@ -174,7 +192,7 @@ WHERE run_date = @run_date AND report_type = @report_type AND email_sent
 WITH last_run AS (
   SELECT run_id, run_date
   FROM `{self.run_log}`
-  WHERE status = 'success' AND run_date < @run_date
+  WHERE status = 'success' AND run_date < @run_date AND day_timezone = @day_timezone
   ORDER BY finished_at DESC
   LIMIT 1
 )
@@ -184,18 +202,18 @@ JOIN last_run AS r ON t.run_id = r.run_id
 GROUP BY t.usage_date
 ORDER BY t.usage_date
 """
-        previous = self.runner.query_df("history_previous_daily", sql, {"run_date": run_date})
+        previous = self.runner.query_df("history_previous_daily", sql, {"run_date": run_date, "day_timezone": self.day_timezone})
         if len(previous):
             data.previous_run_date = previous["run_date"].iloc[0]
             data.previous_daily = previous[["usage_date", "amount"]].copy()
         sql = f"""
 SELECT grand_total, run_date
 FROM `{self.run_log}`
-WHERE status = 'success' AND report_type = 'monthly' AND report_day = @report_day
+WHERE status = 'success' AND report_type = 'monthly' AND report_day = @report_day AND day_timezone = @day_timezone
 ORDER BY finished_at DESC
 LIMIT 1
 """
-        month = self.runner.query_df("history_month_report", sql, {"report_day": previous_month_last_day})
+        month = self.runner.query_df("history_month_report", sql, {"report_day": previous_month_last_day, "day_timezone": self.day_timezone})
         if len(month):
             data.month_report_total = float(month.iloc[0]["grand_total"])
             data.month_report_run_date = month.iloc[0]["run_date"]
@@ -203,6 +221,7 @@ LIMIT 1
 
     def record(self, run: dict, daily_totals: pd.DataFrame | None) -> None:
         bq = self._bigquery
+        run = {"day_timezone": self.day_timezone, **run}
         row = {name: run.get(name) for name, _ in RUN_LOG_SCHEMA}
         for key, value in list(row.items()):
             if isinstance(value, datetime):

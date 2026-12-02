@@ -316,7 +316,7 @@ def _intro(report) -> str:
 def render_email(report, attachment: tuple[bool, str] | None = None) -> tuple[str, str, str]:
     config = report.config
     attachment_note = attachment[1] if attachment else "The attached workbook contains the full analysis."
-    basis = f"Usage cost in INR on {config.timezone} days, before credits; tax and adjustments excluded."
+    basis = f"Usage cost in INR on {config.time_basis}, before credits; tax and adjustments excluded."
     flags = _email_flags(report)
     flag_html = "".join(f"<li>{_e(flag)}</li>" for flag in flags) or "<li>No data-quality issues detected.</li>"
     footnote = f'<p style="{FONT}">{_e(config.management_footnote)}</p>' if config.management_footnote else ""

@@ -15,6 +15,7 @@ EXPECTED_SHEETS = [
     "Summary",
     "Management View",
     "Portfolio x Service",
+    "Portfolio x SKU",
     "Portfolio Hierarchy",
     "Env View",
     "Team View",

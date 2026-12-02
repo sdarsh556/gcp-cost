@@ -234,7 +234,7 @@ def _write_management(workbook: xlsxwriter.Workbook, formats: Formats, report) -
     sheet = workbook.add_worksheet("Management View")
     columns = management_columns(plan)
     sheet.write(0, 0, "GCP cost by portfolio", f.title)
-    sheet.write(1, 0, f"{plan.describe()}. Usage cost in INR, {report.config.timezone} days, before credits; tax excluded.", f.subtitle)
+    sheet.write(1, 0, f"{plan.describe()}. Usage cost in INR, {report.config.time_basis}, before credits; tax excluded.", f.subtitle)
     header_row = 3
     sheet.write(header_row, 0, "Portfolio", f.mv_header)
     sheet.write(header_row, 1, "Service / Line Item", f.mv_header)

@@ -49,7 +49,7 @@ def _context(config: EmailConfig) -> ssl.SSLContext:
 
 
 def send_message(config: EmailConfig, message: EmailMessage, recipients: list[str]) -> None:
-    password = os.environ.get("SMTP_PASSWORD", "")
+    password = config.password or os.environ.get("SMTP_PASSWORD", "")
     timeout = config.timeout_seconds
     if config.security == "ssl":
         server = smtplib.SMTP_SSL(config.smtp_host, config.smtp_port, context=_context(config), timeout=timeout)

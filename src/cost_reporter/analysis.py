@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -246,7 +247,7 @@ def _completeness_text(completeness: dict, config: AppConfig) -> tuple[str, str]
         stamp = pd.Timestamp(cutoff)
         if stamp.tzinfo is None:
             stamp = stamp.tz_localize("UTC")
-        cutoff_text = stamp.tz_convert(config.timezone).strftime("%d %b %Y %H:%M") + f" ({config.timezone})"
+        cutoff_text = stamp.tz_convert(config.schedule_timezone).strftime("%d %b %Y %H:%M") + f" ({config.schedule_timezone})"
     return completeness.get("status", "Not checked"), cutoff_text
 
 
@@ -265,14 +266,14 @@ def build_summary(
         ("Run date", f"{plan.run_date:%d %b %Y}"),
         ("Report day (T-2)", f"{plan.report_day:%d %b %Y}"),
         ("Periods", plan.describe()),
-        ("Day boundary", f"{config.timezone}, 00:00 to 23:59"),
+        ("Day boundary", f"{config.time_basis}: {config.timezone}, 00:00 to 23:59"),
         ("Cost measure", f"{config.cost_measure}: usage cost before credits; tax, adjustments and rounding rows excluded"),
         ("Data cut-off (latest export time)", cutoff_text or "Unknown"),
         ("Completeness", f"{status}. {completeness.get('detail', '')}".strip() if completeness else status),
         ("Billing export table", config.billing_table),
         ("Label-driven project", config.main_project),
         ("Configuration version", config.fingerprint),
-        ("Generated at", generated_at.astimezone(config.tzinfo).strftime("%d %b %Y %H:%M")),
+        ("Generated at", generated_at.astimezone(ZoneInfo(config.schedule_timezone)).strftime("%d %b %Y %H:%M") + f" ({config.schedule_timezone})"),
     ]
     blocks = [Block(pd.DataFrame(details, columns=["Item", "Value"]), title="Report details")]
     blocks.append(Block(headline, title="Headline", money=["Amount", "Comparison amount", "Change"], percents=["Change %"]))
@@ -341,6 +342,78 @@ def _portfolio_service(included: pd.DataFrame, plan: ReportPlan) -> Sheet:
             )
         ],
     )
+
+
+def cost_drivers(included: pd.DataFrame, plan: ReportPlan) -> pd.DataFrame:
+    main = plan.main_period
+    comparisons = plan.comparisons_for(main.key)
+    previous = comparisons[0].period if comparisons else None
+    periods = [main] + ([previous] if previous is not None else [])
+    frame = included.copy()
+    frame["Owner"] = frame["owner_label"]
+    frame["Service"] = frame["service"]
+    table = period_table(frame, ["Owner", "Service"], periods, sort_by=main.label)
+    if table.empty:
+        return table
+    table = table.sort_values(main.label, ascending=False, kind="mergesort").reset_index(drop=True)
+    total = float(table[main.label].sum())
+    table.insert(0, "Rank", range(1, len(table) + 1))
+    table["Share of total"] = table[main.label] / total if abs(total) >= ZERO else None
+    table["Cumulative share"] = table[main.label].cumsum() / total if abs(total) >= ZERO else None
+    if previous is not None:
+        table["Change"] = table[main.label] - table[previous.label]
+        table["Change %"] = [
+            (change / prev) if abs(prev) >= ZERO else None for change, prev in zip(table["Change"], table[previous.label])
+        ]
+    return table
+
+
+def _portfolio_sku(included: pd.DataFrame, plan: ReportPlan, config: AppConfig) -> Sheet:
+    periods = list(plan.periods)
+    main = plan.main_period
+    drivers = cost_drivers(included, plan)
+    driver_money = [c for c in drivers.columns if c not in ("Rank", "Owner", "Service", "Share of total", "Cumulative share", "Change %")]
+    blocks = [
+        Block(
+            drivers,
+            title=f"Top cost drivers by owner and service, {main.label}",
+            note="Every owner and service line across all projects, ranked from the largest cost down. Cumulative share shows how much of the total the lines above make up.",
+            money=driver_money,
+            integers=["Rank"],
+            percents=["Share of total", "Cumulative share", "Change %"],
+        )
+    ]
+    project = included[included["project_id"] == config.main_project].copy()
+    if project.empty:
+        blocks.append(Block(pd.DataFrame(), title=f"{config.main_project} by owner, service and SKU"))
+        return Sheet("Portfolio x SKU", blocks)
+    project["Owner"] = project["owner_label"]
+    project["Service"] = project["service"]
+    project["SKU"] = project["sku"]
+    table = period_table(project, ["Owner", "Service", "SKU"], periods)
+    owner_totals = table.groupby("Owner")[main.label].transform("sum")
+    table["Share of owner's cost"] = [(value / owner) if abs(owner) >= ZERO else None for value, owner in zip(table[main.label], owner_totals)]
+    comparisons = plan.comparisons_for(main.key)
+    if comparisons:
+        previous = comparisons[0].period
+        prior = period_table(project, ["Owner", "Service", "SKU"], [previous], drop_zero=False)
+        table = table.merge(prior, on=["Owner", "Service", "SKU"], how="left")
+        table[previous.label] = table[previous.label].fillna(0.0)
+        table["Change"] = table[main.label] - table[previous.label]
+        table["Change %"] = [(change / prev) if abs(prev) >= ZERO else None for change, prev in zip(table["Change"], table[previous.label])]
+    table = table.assign(_owner_total=owner_totals).sort_values(["_owner_total", "Owner", main.label], ascending=[False, True, False], kind="mergesort")
+    table = table.drop(columns=["_owner_total"])
+    money = [c for c in table.columns if c not in ("Owner", "Service", "SKU", "Share of owner's cost", "Change %")]
+    blocks.append(
+        Block(
+            table,
+            title=f"{config.main_project} by owner, service and SKU",
+            note="After attribution: labelled cost, reassigned unlabelled cost and the central lines, each down to the SKU.",
+            money=money,
+            percents=["Share of owner's cost", "Change %"],
+        )
+    )
+    return Sheet("Portfolio x SKU", blocks)
 
 
 def _hierarchy_frame(main: pd.DataFrame) -> pd.DataFrame:
@@ -943,36 +1016,46 @@ def _reconciliation(facts: pd.DataFrame, included: pd.DataFrame, plan: ReportPla
         blocks.append(Block(table, title="Rows excluded from the report (tax, adjustments, rounding)", money=[p.label for p in plan.periods]))
 
     if extras.pacific_daily is not None:
-        pacific = extras.pacific_daily.copy()
-        pacific["usage_date"] = pd.to_datetime(pacific["usage_date"])
-        regular_pacific = pacific[pacific["cost_type"].str.lower() == "regular"]
-        records = []
+        console = extras.pacific_daily.copy()
+        console["usage_date"] = pd.to_datetime(console["usage_date"])
+        kinds = console["cost_type"].str.lower()
+        regular_rows = console[kinds == "regular"]
+        tax_rows = console[kinds == "tax"]
+        other_rows = console[(kinds != "regular") & (kinds != "tax")]
         measure = config.measure_column
+        records = []
         for period in plan.periods:
-            ist = _sum(included, period)
-            pt = _sum(regular_pacific, period, measure) if len(regular_pacific) else 0.0
-            credits = _sum(regular_pacific, period, "credits") if len(regular_pacific) else 0.0
-            cost = _sum(regular_pacific, period, "cost") if len(regular_pacific) else 0.0
+            report_total = _sum(included, period)
+            negotiated_only = _sum(regular_rows, period, measure) if len(regular_rows) else 0.0
+            credits = _sum(regular_rows, period, "credits") if len(regular_rows) else 0.0
+            cost = _sum(regular_rows, period, "cost") if len(regular_rows) else 0.0
             records.append(
                 {
-                    "Period (same dates)": period.label,
-                    f"Report ({config.timezone} days)": ist,
-                    "Pacific days, usage cost": pt,
-                    "Difference": ist - pt,
-                    "Pacific days, cost + credits": cost + credits,
+                    "Period": period.label,
+                    "Report total": report_total,
+                    "Console subtotal, savings = negotiated only": negotiated_only,
+                    "Difference": report_total - negotiated_only,
+                    "Credits (other savings)": credits,
+                    "Console subtotal, all savings": cost + credits,
+                    "Adjustments and rounding": _sum(other_rows, period, "cost") if len(other_rows) else 0.0,
+                    "Tax": _sum(tax_rows, period, "cost") if len(tax_rows) else 0.0,
                 }
             )
         frame = pd.DataFrame(records)
         blocks.append(
             Block(
                 frame,
-                title="Same periods on the console's Pacific-day basis",
-                note="Use the Pacific columns when comparing with the billing console, which uses Pacific time.",
-                money=[c for c in frame.columns if c != "Period (same dates)"],
+                title="Tie-out with the billing console",
+                note=(
+                    f"Same periods on the same {config.time_basis}. In the console, open Reports, group by service, set the time range to the same dates "
+                    "and set Savings to negotiated savings only: its Subtotal should equal the report total. Entries that Google posts after the report "
+                    "runs can move the console by a small amount; the following daily reports show how much earlier days changed."
+                ),
+                money=[c for c in frame.columns if c != "Period"],
             )
         )
     elif extras.pacific_error:
-        blocks.append(Block(pd.DataFrame({"Error": [extras.pacific_error]}), title="Pacific-basis query failed"))
+        blocks.append(Block(pd.DataFrame({"Error": [extras.pacific_error]}), title="Console tie-out query failed"))
 
     if completeness:
         status, cutoff = _completeness_text(completeness, config)
@@ -1164,6 +1247,7 @@ def build_report(
     summary = build_summary(included, plan, config, headline, completeness, flags, generated_at)
     sheets = [
         _portfolio_service(included, plan),
+        _portfolio_sku(included, plan, config),
         _hierarchy(main, plan, config),
         _env_view(main, plan),
         team_sheet,

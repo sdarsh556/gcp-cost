@@ -18,7 +18,7 @@ from .config import AppConfig, ConfigError
 from .discovery import portfolio_key_aliases
 from .excel import write_report
 from .gsu import GsuInputs, hour_window
-from .history import HistoryData, HistoryStore
+from .history import TRIGGER_MANUAL, TRIGGER_SCHEDULED, HistoryData, HistoryStore
 from .mailer import build_message, render_email, render_failure, render_summary_email, send_message
 from .normalize import LabelNormalizer
 from .periods import MONTHLY, WEEKLY, ReportPlan, build_plan, month_end
@@ -31,7 +31,6 @@ log = logging.getLogger(__name__)
 
 TEXT_COLUMNS = ["project_id", "project_name", "service", "sku_id", "sku", "cost_type", "labels_json", "usage_unit", "pricing_unit"]
 NUMERIC_COLUMNS = ["usage_amount", "cost", "cost_eff_default", "cost_at_list", "credits", "row_count"]
-PACIFIC = "America/Los_Angeles"
 
 
 @dataclass
@@ -50,7 +49,7 @@ def has_summary(config: AppConfig, plan: ReportPlan) -> bool:
 
 
 def today_in(config: AppConfig) -> date:
-    return datetime.now(ZoneInfo(config.timezone)).date()
+    return datetime.now(ZoneInfo(config.schedule_timezone)).date()
 
 
 def with_timezone(config: AppConfig, tz: str | None) -> AppConfig:
@@ -140,10 +139,10 @@ def collect_extras(runner, config: AppConfig, plan: ReportPlan, monitoring=None)
         log.warning("Unlabelled resource query failed: %s", exc)
         extras.unlabelled_error = f"{type(exc).__name__}: {exc}"
     try:
-        pacific_params = queries.window_params(config, plan.window_start, plan.window_end, tz=PACIFIC)
-        extras.pacific_daily = runner.query_df("pacific_daily", queries.pacific_daily(config), pacific_params)
+        console_params = queries.window_params(config, plan.window_start, plan.window_end)
+        extras.pacific_daily = runner.query_df("pacific_daily", queries.pacific_daily(config), console_params)
     except Exception as exc:
-        log.warning("Pacific-basis query failed: %s", exc)
+        log.warning("Console tie-out query failed: %s", exc)
         extras.pacific_error = f"{type(exc).__name__}: {exc}"
     try:
         extras.completeness = check_completeness(runner, config, plan)
@@ -336,6 +335,7 @@ def execute_run(
     email_kinds: str = "both",
     archive: bool | None = None,
     monitoring=None,
+    scheduled: bool = False,
 ) -> RunResult:
     if email_kinds not in EMAIL_CHOICES:
         raise ValueError(f"email_kinds must be one of {EMAIL_CHOICES}")
@@ -367,16 +367,32 @@ def execute_run(
         sent[EMAIL_SUMMARY] = False
     else:
         wanted = [kind for kind in wanted if kind != EMAIL_SUMMARY]
+    trigger = TRIGGER_SCHEDULED if scheduled else TRIGGER_MANUAL
+    log.info("Trigger: %s run", trigger)
     if send_email and config.email.enabled:
         for kind in wanted:
-            if store is not None and not force_email and store.already_sent(run_date, plan.report_type, kind):
-                log.info("The %s email of the %s report for %s was already sent; skipping it (use --force-email to resend)", kind, plan.report_type, run_date)
+            if scheduled and store is not None and not force_email and store.already_sent(run_date, plan.report_type, kind):
+                log.info(
+                    "The scheduled %s email of the %s report for %s was already sent; skipping it (use --force-email to resend)",
+                    kind,
+                    plan.report_type,
+                    run_date,
+                )
                 continue
             subject = send_report_email(config, report, workbook) if kind == EMAIL_MAIN else send_summary_email(config, report)
             sent[kind] = True
             if store is not None:
                 try:
-                    store.record_email(run_id, run_date, plan.report_type, kind, subject, len(config.email.to) + len(config.email.cc), datetime.now(timezone.utc))
+                    store.record_email(
+                        run_id,
+                        run_date,
+                        plan.report_type,
+                        kind,
+                        subject,
+                        len(config.email.to) + len(config.email.cc),
+                        datetime.now(timezone.utc),
+                        trigger,
+                    )
                 except Exception as exc:
                     log.warning("Recording the %s email failed: %s", kind, exc)
     elif not send_email:
@@ -412,6 +428,7 @@ def execute_run(
                     "started_at": started,
                     "finished_at": datetime.now(timezone.utc),
                     "message": report.subject,
+                    "trigger": trigger,
                 },
                 report.daily_totals,
             )

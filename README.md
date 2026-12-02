@@ -124,6 +124,14 @@ Exact per-request attribution of GSU tokens to portfolios needs Vertex AI reques
 
 The job's service account needs `roles/monitoring.viewer` on the GSU project. `deploy.ps1` grants it. If Monitoring is unavailable, the report still builds and the GSU sheet explains why.
 
+## Days, settings and secrets in production
+
+- **Billing days** use Pacific time (`timezone: America/Los_Angeles`), the same days as the billing console. The run date follows `schedule_timezone: Asia/Kolkata`, so a run at 08:00 IST on the 22nd reports Pacific 20th. To tie out with the console, set its Savings filter to negotiated savings only; the Reconciliation sheet shows the comparison.
+- **Email settings** come from the Secret Manager secret `cost-reporter-email`, mounted as the environment variable `EMAIL_SETTINGS`. It is a JSON object; any key it contains overrides the `email` section of `report.yaml`. Add a new secret version to change recipients or SMTP settings; the next run uses it.
+- **Config files** are read from `gs://il-gcp-gcs-cost-automation-center/config` (`CONFIG_DIR`) at every run. Upload all seven YAML files there; edit one and the next run picks it up. Check an edit before the next run with `python -m cost_reporter validate-config --config gs://il-gcp-gcs-cost-automation-center/config`.
+- **Run history** lives in `il-gcp-prj-billing-center.finops_reporting`. Create the dataset once; the job creates its tables.
+- **Scheduled runs** pass `run --scheduled`. Only scheduled runs are protected against sending the same email twice, so a manual run never stops the 08:00 email.
+
 ## Configuration files (`config/`)
 
 | File | Purpose |

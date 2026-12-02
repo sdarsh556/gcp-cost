@@ -304,7 +304,9 @@ class SampleRunner:
         if name == "hourly_model_usage":
             return self._hourly_model_usage(params)
         if name == "completeness":
-            day = params["start_date"]
-            stamp = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(hours=30)
-            return pd.DataFrame([{"hours_present": 24, "max_export_time": stamp, "cost_eff_default": 0.0}])
+            from .pipeline import expected_hours
+
+            hours, _, day_end = expected_hours(params["start_date"], self.config.timezone)
+            stamp = day_end + timedelta(hours=12)
+            return pd.DataFrame([{"hours_present": hours, "max_export_time": stamp, "cost_eff_default": 0.0}])
         raise RuntimeError(f"Sample runner does not support query {name}")

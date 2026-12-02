@@ -117,7 +117,7 @@ def test_scenarios_and_marginal_values():
 
 
 def test_shared_attribution_confirms_and_estimates(config):
-    start = datetime(2026, 11, 19, 19, 0, tzinfo=timezone.utc)
+    start = datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc)
     idle_hour = [(1000.0, 0.0, 200.0)] * 60
     busy_hour = [(4000.0, 3000.0, 600.0)] * 60
     m = minutes_frame(start, idle_hour + busy_hour)

@@ -115,7 +115,7 @@ def prepare_minutes(monitoring: GsuMonitoring, config: AppConfig, start: datetim
     frame["idle"] = (frame["capacity"] - frame["dedicated"]).clip(lower=0.0)
     frame["avoidable_shared"] = np.minimum(frame["shared"], frame["idle"])
     frame["usage_date"] = _local_date(frame["hour"], config.timezone)
-    frame["local_hour"] = frame["minute"].dt.tz_convert(config.timezone).dt.hour
+    frame["local_hour"] = frame["minute"].dt.tz_convert(config.schedule_timezone).dt.hour
     return frame, coverage
 
 
