@@ -268,3 +268,36 @@ WHERE _PARTITIONTIME >= TIMESTAMP('2026-01-01')
   AND LOWER(sku.description) NOT LIKE '%storage%'
 GROUP BY 1, 2, 3
 ORDER BY first_day
+
+
+
+{
+  "smtp_host": "smtp.prodicicilombard.com",
+  "smtp_port": 587,
+  "security": "starttls",
+  "verify_tls": false,
+  "login": false,
+  "username": "gcp@icicilombard.com",
+  "password": "",
+  "sender": "gcp@icicilombard.com",
+  "to": ["first.person@icicilombard.com"],
+  "cc": ["second.person@icicilombard.com"],
+  "failure_to": []
+}
+
+
+
+# SMTP Configuration
+SMTP_HOST=smtp.prodicicilombard.com
+SMTP_PORT=587
+SMTP_SECURITY=starttls
+SMTP_VERIFY_TLS=false
+SMTP_LOGIN=false
+SMTP_USERNAME=gcp@icicilombard.com
+SMTP_PASSWORD=
+
+# Email Configuration
+SENDER_EMAIL=gcp@icicilombard.com
+EMAIL_TO=first.person@icicilombard.com
+EMAIL_CC=second.person@icicilombard.com
+EMAIL_FAILURE_TO=

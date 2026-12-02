@@ -54,7 +54,45 @@ def test_email_settings_secret_overrides_report_yaml(monkeypatch):
     assert "Secret Manager" in config.email.source
 
 
-@pytest.mark.parametrize("payload, message", [("{not json", "not valid JSON"), ('{"smtp_hots": "x"}', "unknown keys"), ("[1, 2]", "JSON object")])
+def test_email_settings_secret_in_key_value_form(monkeypatch):
+    secret = "\n".join(
+        [
+            "# SMTP Configuration",
+            "SMTP_HOST=smtp.example.internal",
+            "SMTP_PORT=587",
+            "SMTP_SECURITY=starttls",
+            "SMTP_VERIFY_TLS=false",
+            "SMTP_LOGIN=false",
+            "SMTP_USERNAME=reports@example.com",
+            "SMTP_PASSWORD=",
+            "",
+            "# Email Configuration",
+            "SENDER_EMAIL=reports@example.com",
+            'EMAIL_TO="a@example.com, b@example.com"',
+            "EMAIL_CC=c@example.com",
+        ]
+    )
+    monkeypatch.setenv("EMAIL_SETTINGS", secret)
+    config = load_config(str(CONFIG_DIR))
+    email = config.email
+    assert (email.smtp_host, email.smtp_port, email.security, email.verify_tls, email.login) == ("smtp.example.internal", 587, "starttls", False, False)
+    assert email.to == ["a@example.com", "b@example.com"]
+    assert email.cc == ["c@example.com"]
+    assert email.password == ""
+    assert email.missing_fields() == []
+
+
+@pytest.mark.parametrize(
+    "payload, message",
+    [
+        ("{not json", "not valid JSON"),
+        ('{"smtp_hots": "x"}', "unknown keys"),
+        ("SMTP_HOTS=x", "unknown keys"),
+        ("SMTP_PORT=abc", "whole number"),
+        ("SMTP_LOGIN=maybe", "true or false"),
+        ("just text", "KEY=VALUE"),
+    ],
+)
 def test_email_settings_secret_errors(monkeypatch, payload, message):
     monkeypatch.setenv("EMAIL_SETTINGS", payload)
     with pytest.raises(ConfigError) as error:

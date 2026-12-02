@@ -356,6 +356,91 @@ def _portfolio_id(value: Any, aliases: dict[str, str]) -> str:
     return aliases.get(token, token)
 
 
+SECRET_KEYS = {
+    "EMAIL_ENABLED": "enabled",
+    "SMTP_HOST": "smtp_host",
+    "SMTP_PORT": "smtp_port",
+    "SMTP_SECURITY": "security",
+    "SMTP_VERIFY_TLS": "verify_tls",
+    "SMTP_CA_FILE": "ca_file",
+    "SMTP_LOGIN": "login",
+    "SMTP_USERNAME": "username",
+    "SMTP_PASSWORD": "password",
+    "SMTP_TIMEOUT_SECONDS": "timeout_seconds",
+    "SENDER_EMAIL": "sender",
+    "EMAIL_TO": "to",
+    "EMAIL_CC": "cc",
+    "EMAIL_FAILURE_TO": "failure_to",
+    "EMAIL_SUBJECT_PREFIX": "subject_prefix",
+}
+_SECRET_BOOLEANS = {"enabled", "verify_tls", "login"}
+_SECRET_INTEGERS = {"smtp_port", "timeout_seconds"}
+_SECRET_LISTS = {"to", "cc", "failure_to"}
+
+
+def _secret_value(name: str, value: str, errors: list[str]):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    if name in _SECRET_BOOLEANS:
+        lowered = value.lower()
+        if lowered in ("true", "yes", "1", "on"):
+            return True
+        if lowered in ("false", "no", "0", "off", ""):
+            return False
+        errors.append(f"{EMAIL_SETTINGS_ENV}: {name} must be true or false, got {value!r}")
+        return None
+    if name in _SECRET_INTEGERS:
+        try:
+            return int(value)
+        except ValueError:
+            errors.append(f"{EMAIL_SETTINGS_ENV}: {name} must be a whole number, got {value!r}")
+            return None
+    if name in _SECRET_LISTS:
+        return [part.strip() for part in re.split(r"[,;]", value) if part.strip()]
+    return value
+
+
+def parse_email_secret(payload: str, errors: list[str]) -> dict | None:
+    text = payload.strip()
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            errors.append(f"{EMAIL_SETTINGS_ENV}: not valid JSON ({exc.msg} at position {exc.pos})")
+            return None
+        if not isinstance(data, dict):
+            errors.append(f"{EMAIL_SETTINGS_ENV}: must be a JSON object")
+            return None
+        unknown = sorted(k for k in data if k not in EmailConfig.__dataclass_fields__)
+        if unknown:
+            errors.append(f"{EMAIL_SETTINGS_ENV}: unknown keys {unknown}")
+        return {k: v for k, v in data.items() if k in EmailConfig.__dataclass_fields__}
+    result: dict = {}
+    unknown: list[str] = []
+    for number, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.lower().startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            errors.append(f"{EMAIL_SETTINGS_ENV}: line {number} is not in KEY=VALUE form")
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip().upper()
+        name = SECRET_KEYS.get(key)
+        if name is None:
+            unknown.append(key)
+            continue
+        parsed = _secret_value(name, value, errors)
+        if parsed is not None:
+            result[name] = parsed
+    if unknown:
+        errors.append(f"{EMAIL_SETTINGS_ENV}: unknown keys {sorted(unknown)}; allowed keys are {sorted(SECRET_KEYS)}")
+    return result
+
+
 def resolve_config_dir(explicit: str | None = None) -> str:
     if explicit:
         return explicit
@@ -451,20 +536,10 @@ def load_config(location: str | None = None) -> AppConfig:
     email_source = "report.yaml"
     secret_payload = os.environ.get(EMAIL_SETTINGS_ENV, "").strip()
     if secret_payload:
-        try:
-            overlay = json.loads(secret_payload)
-        except json.JSONDecodeError as exc:
-            overlay = None
-            errors.append(f"{EMAIL_SETTINGS_ENV}: not valid JSON ({exc.msg} at position {exc.pos})")
+        overlay = parse_email_secret(secret_payload, errors)
         if overlay is not None:
-            if not isinstance(overlay, dict):
-                errors.append(f"{EMAIL_SETTINGS_ENV}: must be a JSON object")
-            else:
-                unknown = sorted(k for k in overlay if k not in EmailConfig.__dataclass_fields__)
-                if unknown:
-                    errors.append(f"{EMAIL_SETTINGS_ENV}: unknown keys {unknown}")
-                email_raw.update({k: v for k, v in overlay.items() if k in EmailConfig.__dataclass_fields__})
-                email_source = f"{EMAIL_SETTINGS_ENV} (Secret Manager)"
+            email_raw.update(overlay)
+            email_source = f"{EMAIL_SETTINGS_ENV} (Secret Manager)"
     email = EmailConfig(**{k: v for k, v in email_raw.items() if k in EmailConfig.__dataclass_fields__})
     email.source = email_source
     email.to = _as_list(email.to)
