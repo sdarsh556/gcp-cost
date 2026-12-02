@@ -312,3 +312,27 @@ gcloud storage cp config\gsu_orders.yaml gs://il-gcp-gcs-cost-automation-center/
 powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -DryRun -AlertEmail <your address>
 
 validate-config should end with "GSU orders: 3 in gsu_orders.yaml, 1 active today".
+
+
+SELECT
+  IF(m IS NULL, 'Total', FORMAT_DATE('%b %Y', m)) AS month,
+  ROUND(SUM(IFNULL(cost_at_effective_price_default, cost))) AS gemini_3_5_flash_payg_inr
+FROM (
+  SELECT
+    DATE_TRUNC(DATE(usage_start_time, 'America/Los_Angeles'), MONTH) AS m,
+    cost_at_effective_price_default,
+    cost
+  FROM `il-gcp-prj-billing-center.billing_export.gcp_billing_export_resource_v1_011FE4_6CB7DB_CC1D46`
+  WHERE _PARTITIONTIME >= TIMESTAMP('2026-06-25')
+    AND _PARTITIONTIME < TIMESTAMP('2026-12-10')
+    AND DATE(usage_start_time, 'America/Los_Angeles') BETWEEN '2026-07-01' AND '2026-11-30'
+    AND project.id = 'il-gcp-prj-aiagentspace-ss'
+    AND service.description = 'Vertex AI'
+    AND IFNULL(cost_type, 'regular') = 'regular'
+    AND location.region = 'asia-south1'
+    AND REGEXP_CONTAINS(LOWER(sku.description), r'gemini 3\.5 flash')
+    AND REGEXP_CONTAINS(LOWER(sku.description), r'input|output')
+    AND NOT REGEXP_CONTAINS(LOWER(sku.description), r'flash[\s-]*lite|storage|batch')
+)
+GROUP BY ROLLUP(m)
+ORDER BY m IS NULL, m
