@@ -250,3 +250,21 @@ WHERE _PARTITIONTIME >= TIMESTAMP('2026-10-25')
   )
 GROUP BY 1, 2, 3, 4, usage_start_time
 ORDER BY usage_start_time
+
+
+
+SELECT
+  sku.id AS sku_id,
+  sku.description AS sku,
+  usage.unit AS unit,
+  MIN(DATE(usage_start_time, 'America/Los_Angeles')) AS first_day,
+  MAX(DATE(usage_start_time, 'America/Los_Angeles')) AS last_day,
+  ROUND(SUM(usage.amount) / 86400, 1) AS gsu_days,
+  ROUND(SUM(IFNULL(cost_at_effective_price_default, cost)), 2) AS cost
+FROM `il-gcp-prj-billing-center.billing_export.gcp_billing_export_resource_v1_011FE4_6CB7DB_CC1D46`
+WHERE _PARTITIONTIME >= TIMESTAMP('2026-01-01')
+  AND service.description = 'Vertex AI'
+  AND (LOWER(sku.description) LIKE '%provisioned%' OR LOWER(sku.description) LIKE '%gsu%' OR usage.unit = 'seconds')
+  AND LOWER(sku.description) NOT LIKE '%storage%'
+GROUP BY 1, 2, 3
+ORDER BY first_day
