@@ -301,3 +301,14 @@ SENDER_EMAIL=gcp@icicilombard.com
 EMAIL_TO=first.person@icicilombard.com
 EMAIL_CC=second.person@icicilombard.com
 EMAIL_FAILURE_TO=
+
+
+
+Commands
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m cost_reporter validate-config
+.\.venv\Scripts\python.exe -m cost_reporter run --run-date 2026-12-02 --no-email --no-history
+gcloud storage cp config\gsu_orders.yaml gs://il-gcp-gcs-cost-automation-center/config/gsu_orders.yaml
+powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -DryRun -AlertEmail <your address>
+
+validate-config should end with "GSU orders: 3 in gsu_orders.yaml, 1 active today".
