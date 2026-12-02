@@ -24,11 +24,11 @@ DOWN = "color: #2E7D32;"
 
 
 def _management_table(report, summary: bool = False) -> str:
-    from ..changes import highlight, management_columns, row_change
+    from ..changes import highlight, management_columns, row_change, visible_rows
 
     plan = report.plan
     columns = management_columns(plan, summary)
-    rows = report.management
+    rows = visible_rows(report.management, plan, summary)
     segments = []
     for row in rows:
         grouped = row.section not in ("central", "grand")
@@ -378,13 +378,13 @@ def render_email(report, attachment: tuple[bool, str] | None = None) -> tuple[st
 
 
 def _management_text(report, summary: bool = False) -> list[str]:
-    from ..changes import management_columns, row_change
+    from ..changes import management_columns, row_change, visible_rows
 
     plan = report.plan
     columns = management_columns(plan, summary)
     header = ["Portfolio", "Service / Line Item"] + [c.header for c in columns]
     lines = [" | ".join(header)]
-    for row in report.management:
+    for row in visible_rows(report.management, plan, summary):
         cells = [row.group, row.line]
         for column in columns:
             if column.kind == "pct":

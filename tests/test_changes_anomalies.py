@@ -186,3 +186,44 @@ def test_archive_files(config, tmp_path):
     assert archive.folder_uri("gs://bucket/reports/", date(2026, 11, 30)) == "gs://bucket/reports/2026/11/30"
     csv = pd.read_csv(files["management_view.csv"], encoding="utf-8-sig")
     assert "% change vs 08-14 Nov 2026" in csv.columns
+
+
+def _mv(plan, section, group, line, kind, **by_key):
+    return MVRow(section, group, line, kind, {plan.period(key).label: value for key, value in by_key.items()})
+
+
+def test_zero_cost_lines_are_hidden_from_the_management_view(config):
+    plan = plan_for(config, date(2026, 12, 2))
+    rows = [
+        _mv(plan, "central", "Central", "Support", "line", month=5200.0, prev_month=5200.0),
+        _mv(plan, "central", "Central", "Old Subscription", "line", month=0.0, prev_month=900.0),
+        _mv(plan, "portfolio", "Sachin Thakkar", "BigQuery", "line", month=1200.0, prev_month=1000.0),
+        _mv(plan, "portfolio", "Sachin Thakkar", "Cloud DNS", "line", month=0.2, prev_month=4.0),
+        _mv(plan, "portfolio", "Sachin Thakkar", "Total", "total", month=1200.2, prev_month=1004.0),
+        _mv(plan, "portfolio", "Steve Dsouza", "Pub/Sub", "line", month=0.0, prev_month=30.0),
+        _mv(plan, "portfolio", "Steve Dsouza", "Total", "total", month=0.0, prev_month=30.0),
+        _mv(plan, "grand", "Grand Total", "", "grand", month=6400.2, prev_month=7134.0),
+    ]
+    kept = [(row.group, row.line) for row in changes.visible_rows(rows, plan)]
+    assert kept == [("Central", "Support"), ("Sachin Thakkar", "BigQuery"), ("Sachin Thakkar", "Total"), ("Grand Total", "")]
+    frame = changes.management_frame(rows, plan, summary=True)
+    assert list(frame["Service / Line Item"]) == ["Support", "BigQuery", "Total", ""]
+
+
+def test_daily_view_keeps_lines_with_month_to_date_cost(config):
+    plan = plan_for(config, date(2026, 11, 22))
+    rows = [
+        _mv(plan, "portfolio", "Ratan Saxena", "Cloud Run", "line", day=0.0, prev_day=0.0, mtd=350.0),
+        _mv(plan, "portfolio", "Ratan Saxena", "Artifact Registry", "line", day=0.0, prev_day=12.0, mtd=0.0),
+        _mv(plan, "portfolio", "Ratan Saxena", "Total", "total", day=0.0, prev_day=12.0, mtd=350.0),
+        _mv(plan, "grand", "Grand Total", "", "grand", day=0.0, prev_day=12.0, mtd=350.0),
+    ]
+    kept = [row.line for row in changes.visible_rows(rows, plan)]
+    assert kept == ["Cloud Run", "Total", ""]
+    weekly = plan_for(config, date(2026, 11, 23))
+    week_rows = [
+        _mv(weekly, "portfolio", "Ratan Saxena", "Cloud Run", "line", day=0.0, week=0.0, prev_week=80.0, mtd=0.0),
+        _mv(weekly, "grand", "Grand Total", "", "grand", day=0.0, week=0.0, prev_week=80.0, mtd=0.0),
+    ]
+    assert [row.line for row in changes.visible_rows(week_rows, weekly)] == [""]
+    assert [row.line for row in changes.visible_rows(week_rows, weekly, summary=True)] == [""]

@@ -137,10 +137,38 @@ def for_sheet(frame: pd.DataFrame, result: BiggestChanges) -> pd.DataFrame:
     return out[["Owner", "Service / Line Item", result.previous.label, result.current.label, "Change", "Change %"]]
 
 
+SHOWN_ZERO = 0.5
+
+
+def visible_rows(rows, plan: ReportPlan, summary: bool = False) -> list:
+    labels = [c.label for c in management_columns(plan, summary) if c.kind == "value"]
+    previous = change_pair(plan)[1]
+    cost_labels = [label for label in labels if label != previous.label] or labels
+
+    def shown(row) -> bool:
+        return any(abs(float(row.values.get(label, 0.0))) >= SHOWN_ZERO for label in cost_labels)
+
+    lines_kept: dict[tuple[str, str], int] = {}
+    for row in rows:
+        if row.kind == "line" and shown(row):
+            key = (row.section, row.group)
+            lines_kept[key] = lines_kept.get(key, 0) + 1
+    result = []
+    for row in rows:
+        if row.kind == "grand":
+            result.append(row)
+        elif row.kind == "line":
+            if shown(row):
+                result.append(row)
+        elif lines_kept.get((row.section, row.group), 0) or shown(row):
+            result.append(row)
+    return result
+
+
 def management_frame(rows, plan: ReportPlan, summary: bool = False) -> pd.DataFrame:
     columns = management_columns(plan, summary)
     records = []
-    for row in rows:
+    for row in visible_rows(rows, plan, summary):
         record = {"Portfolio": row.group, "Service / Line Item": row.line}
         for column in columns:
             if column.kind == "pct":

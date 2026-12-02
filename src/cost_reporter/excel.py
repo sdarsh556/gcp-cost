@@ -227,7 +227,7 @@ def write_sheets(path: Path, sheets: list[Sheet]) -> Path:
 
 def _write_management(workbook: xlsxwriter.Workbook, formats: Formats, report) -> None:
     from .analysis import MVRow
-    from .changes import highlight, management_columns, row_change
+    from .changes import highlight, management_columns, row_change, visible_rows
 
     f = formats
     plan = report.plan
@@ -242,7 +242,7 @@ def _write_management(workbook: xlsxwriter.Workbook, formats: Formats, report) -
         sheet.write(header_row, 2 + index, column.header, f.mv_header)
     sheet.set_row(header_row, 30)
 
-    rows: list[MVRow] = report.management
+    rows: list[MVRow] = visible_rows(report.management, plan)
     segments: list[list[MVRow]] = []
     for row in rows:
         grouped = row.section not in ("central", "grand")
