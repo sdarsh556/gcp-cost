@@ -399,3 +399,20 @@ FROM (
 )
 GROUP BY ROLLUP(m)
 ORDER BY m IS NULL, m
+
+
+SELECT
+  DATE(usage_start_time, 'America/Los_Angeles') AS usage_day,
+  service.description AS service,
+  sku.description AS sku,
+  usage.unit AS usage_unit,
+  usage.pricing_unit AS pricing_unit,
+  SUM(usage.amount) AS usage_amount,
+  SUM(usage.amount_in_pricing_units) AS pricing_amount,
+  ROUND(SUM(IFNULL(cost_at_effective_price_default, cost)), 2) AS cost_inr
+FROM `il-gcp-prj-billing-center.billing_export.gcp_billing_export_resource_v1_011FE4_6CB7DB_CC1D46`
+WHERE _PARTITIONTIME >= TIMESTAMP('2026-11-27')
+  AND DATE(usage_start_time, 'America/Los_Angeles') BETWEEN '2026-11-29' AND '2026-12-07'
+  AND REGEXP_CONTAINS(LOWER(sku.description), r'provisioned throughput')
+GROUP BY 1, 2, 3, 4, 5
+ORDER BY 1
