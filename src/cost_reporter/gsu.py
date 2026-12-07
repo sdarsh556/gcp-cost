@@ -289,8 +289,8 @@ def prepare_minutes(
     pair_orders = orders_for(config, model, location) if config.gsu_orders_loaded else []
     raw_gsu = hourly["gsu_limit"]
     if pair_orders:
-        days = _local_date(pd.Series(hours, index=hours), config.timezone)
-        from_orders = pd.Series([ordered_gsus(pair_orders, d.date()) for d in days], index=hours)
+        local_hours = hours.tz_convert(config.timezone).tz_localize(None)
+        from_orders = pd.Series([sum(o.gsus for o in pair_orders if o.active_at(h.to_pydatetime())) for h in local_hours], index=hours, dtype=float)
         filled = raw_gsu.fillna(from_orders)
     elif has_obs.any():
         filled = raw_gsu.ffill(limit=6).bfill(limit=6).fillna(0.0)
@@ -383,10 +383,35 @@ def gsu_fee_daily(included: pd.DataFrame) -> pd.DataFrame:
     if rows.empty:
         return pd.DataFrame(columns=columns)
     rows["term"] = rows["sku"].map(parse_term) if "sku" in rows.columns else ""
-    unit = rows["usage_unit"].astype(str).str.lower() if "usage_unit" in rows.columns else pd.Series("", index=rows.index)
-    usage = pd.to_numeric(rows["usage_amount"], errors="coerce").fillna(0.0) if "usage_amount" in rows.columns else 0.0
-    rows["gsu_days"] = np.where(unit.isin(["seconds", "second", "s"]), usage / 86400.0, np.nan)
-    return rows.groupby(["usage_date", "term"], as_index=False, dropna=False).agg(amount=("amount", "sum"), gsu_days=("gsu_days", "sum"))
+    rows["gsu_days"] = gsu_days_billed(rows)
+    return rows.groupby(["usage_date", "term"], as_index=False, dropna=False).agg(
+        amount=("amount", "sum"), gsu_days=("gsu_days", lambda s: s.sum(min_count=1))
+    )
+
+
+def gsu_days_billed(rows: pd.DataFrame) -> pd.Series:
+    unit = rows["usage_unit"].fillna("").astype(str).str.strip().str.lower() if "usage_unit" in rows.columns else pd.Series("", index=rows.index)
+    usage = pd.to_numeric(rows["usage_amount"], errors="coerce").fillna(0.0) if "usage_amount" in rows.columns else pd.Series(0.0, index=rows.index)
+    days_in_month = pd.to_datetime(rows["usage_date"]).dt.days_in_month.astype(float)
+    result = pd.Series(np.nan, index=rows.index, dtype=float)
+    result[unit.isin(["seconds", "second", "s"])] = usage / 86400.0
+    result[unit.isin(["hours", "hour", "h"])] = usage / 24.0
+    result[unit.isin(["days", "day", "d"])] = usage
+    months = unit.str.startswith("month")
+    result[months] = usage[months] * days_in_month[months]
+    return result
+
+
+def fee_by_model(included: pd.DataFrame, config: AppConfig) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+    rows = included[(included["bucket"] == BUCKET_CENTRAL) & (included["rule_id"] == "gsu")] if included is not None and len(included) else pd.DataFrame()
+    if rows.empty:
+        return {}, pd.DataFrame(columns=["usage_date", "amount"])
+    model = rows["gsu_model"].fillna("").astype(str) if "gsu_model" in rows.columns else pd.Series("", index=rows.index)
+    assigned = {}
+    for key, group in rows[model != ""].groupby(model[model != ""].map(lambda m: pair_billing_key(m, config))):
+        assigned[key] = group.groupby("usage_date", as_index=False)["amount"].sum()
+    unassigned = rows[model == ""].groupby("usage_date", as_index=False)["amount"].sum()
+    return assigned, unassigned
 
 
 def gsu_cost_series(included: pd.DataFrame) -> pd.DataFrame:
@@ -1494,16 +1519,23 @@ def orders_check(
 
     main = plan.main_period
     day = main.start
-    billed = fees.groupby("usage_date")["gsu_days"].sum() if fees is not None and len(fees) else pd.Series(dtype=float)
+    if fees is not None and len(fees):
+        billed = fees.groupby("usage_date")["gsu_days"].sum(min_count=1)
+        billed.index = pd.to_datetime(billed.index)
+    else:
+        billed = pd.Series(dtype=float)
     monitor = {}
+    observed_hours: dict[pd.Timestamp, set] = {}
     for pair, section in sections.items():
         m = section.minutes
         if m is None or m.empty:
             continue
         hours = m.groupby("hour").agg(gsu=("gsu_limit", "max"), observed=("gsu_observed", "max"), usage_date=("usage_date", "first"))
         observed = hours[hours["observed"]]
-        by_day = observed.groupby("usage_date").agg(gsu=("gsu", "mean"), hours=("gsu", "size"))
-        monitor[pair] = by_day
+        for hour, day_value in zip(observed.index, observed["usage_date"]):
+            observed_hours.setdefault(pd.Timestamp(day_value), set()).add(hour)
+        monitor[pair] = observed.groupby("usage_date")["gsu"].sum() / 24.0
+    fee_days = set(pd.to_datetime(fees["usage_date"])) if fees is not None and len(fees) else set()
     rows = []
     issues: dict[str, list[date]] = {}
     while day <= main.end:
@@ -1514,9 +1546,10 @@ def orders_check(
         monitored_total = 0.0
         monitored_known = False
         parts = []
+        day_known = len(observed_hours.get(stamp, ())) >= MIN_OBSERVED_HOURS
         for pair, by_day in monitor.items():
-            if stamp in by_day.index and by_day.loc[stamp, "hours"] >= MIN_OBSERVED_HOURS:
-                value = float(by_day.loc[stamp, "gsu"])
+            if day_known:
+                value = round(float(by_day.get(stamp, 0.0)), 2)
                 monitored_total += value
                 monitored_known = True
                 if value > 0:
@@ -1537,10 +1570,17 @@ def orders_check(
                 key = f"Billing shows GSU fees for {billed_value:.1f} GSUs but Cloud Monitoring shows {monitored_total:g}"
                 issues.setdefault(key, []).append(day)
                 status.append("Billing differs from Monitoring")
+            if monitored_known and monitored_total > 0.5 and np.isnan(billed_value) and stamp not in fee_days:
+                key = (
+                    "Cloud Monitoring shows GSUs but no GSU fee was found in billing; if Google renamed the fee SKU, add its SKU ID to the gsu rule in rules.yaml. "
+                    "The cost is still in the report under its service"
+                )
+                issues.setdefault(key, []).append(day)
+                status.append("No GSU fee in billing")
         rows.append(
             {
                 "Date": day,
-                "GSUs billed (fee seconds / 86,400)": None if np.isnan(billed_value) else billed_value,
+                "GSUs billed (from the fee usage)": None if np.isnan(billed_value) else billed_value,
                 "GSUs in Cloud Monitoring": monitored_total if monitored_known else None,
                 "By model": ", ".join(parts),
                 "GSUs in gsu_orders.yaml": ordered_total if config.gsu_orders_loaded else None,
@@ -1560,7 +1600,46 @@ def orders_check(
     return orders_table, pd.DataFrame(rows), flags
 
 
-def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, config: AppConfig, history: pd.DataFrame | None = None) -> GsuResult:
+def _pair_fees(included: pd.DataFrame, pair_minutes: dict[tuple[str, str], pd.DataFrame], config: AppConfig) -> tuple[dict[tuple[str, str], pd.DataFrame], list[str]]:
+    assigned, unassigned = fee_by_model(included, config)
+    flags: list[str] = []
+    parts: dict[tuple[str, str], list[pd.DataFrame]] = {pair: [] for pair in pair_minutes}
+    leftover = [unassigned] if len(unassigned) else []
+    for key, fees in assigned.items():
+        group = {pair: frame for pair, frame in pair_minutes.items() if pair_billing_key(pair[0], config) == key}
+        if not group:
+            leftover.append(fees)
+            continue
+        if len(group) == 1:
+            parts[next(iter(group))].append(fees)
+            continue
+        split, _ = split_fee(fees, group, config)
+        for pair, frame in split.items():
+            parts[pair].append(frame)
+    if leftover:
+        split, flags = split_fee(pd.concat(leftover, ignore_index=True), pair_minutes, config)
+        for pair, frame in split.items():
+            parts[pair].append(frame)
+    result = {}
+    for pair, frames in parts.items():
+        frames = [f for f in frames if len(f)]
+        if frames:
+            combined = pd.concat(frames, ignore_index=True)
+            combined["usage_date"] = pd.to_datetime(combined["usage_date"])
+            result[pair] = combined.groupby("usage_date", as_index=False)["amount"].sum()
+        else:
+            result[pair] = pd.DataFrame(columns=["usage_date", "amount"])
+    return result, flags
+
+
+def analyse(
+    inputs: GsuInputs | None,
+    included: pd.DataFrame,
+    plan: ReportPlan,
+    config: AppConfig,
+    history: pd.DataFrame | None = None,
+    fee_split: pd.DataFrame | None = None,
+) -> GsuResult:
     gsu = config.gsu
     if not gsu.enabled:
         return _empty_result("disabled in report.yaml (gsu.enabled).")
@@ -1612,7 +1691,7 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
     if coverage < 0.95:
         flags.append(f"Cloud Monitoring covered only {coverage:.0%} of the hours in the GSU analysis window; GSU figures are partial.")
 
-    fee_by_pair, fee_flags = split_fee(fees, pair_minutes, config)
+    fee_by_pair, fee_flags = _pair_fees(included, pair_minutes, config)
     if gsu.gsu_cost_per_gsu_day:
         fee_flags = []
     flags.extend(fee_flags)
@@ -1702,7 +1781,7 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
         Block(
             overview,
             title=f"GSUs by model and region, {main.label}",
-            note="Models and regions are detected from Cloud Monitoring (dedicated_gsu_limit) and gsu_orders.yaml. When two models have GSUs on the same day, the fee is split by GSU-hours.",
+            note="Models and regions are detected from Cloud Monitoring (dedicated_gsu_limit) and gsu_orders.yaml. GSU cost is each model's share of the billed fee, as on the Management View.",
             money=["GSU cost", "Pay-as-you-go value of GSU traffic", "GSU saving (negative = overspend)"],
             numbers=["Average GSUs"],
             percents=["Utilisation", "Break-even utilisation"],
@@ -1715,12 +1794,31 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
 
     fee_terms = pd.DataFrame()
     if len(fees):
-        main_fees = _in(fees, main)
-        if main_fees is not None and len(main_fees):
-            fee_terms = main_fees.groupby("term", as_index=False).agg(amount=("amount", "sum"), gsu_days=("gsu_days", "sum"))
-            fee_terms["Fee per GSU per day"] = np.where(fee_terms["gsu_days"] > 0, fee_terms["amount"] / fee_terms["gsu_days"].where(fee_terms["gsu_days"] > 0, 1), np.nan)
-            fee_terms["term"] = fee_terms["term"].replace("", "Term not in SKU name")
-            fee_terms = fee_terms.rename(columns={"term": "Term (from the SKU name)", "amount": "GSU fee", "gsu_days": "GSU-days billed"})
+        by_month = fees.copy()
+        by_month["usage_date"] = pd.to_datetime(by_month["usage_date"])
+        by_month["month_start"] = by_month["usage_date"].dt.to_period("M").dt.to_timestamp()
+        fee_terms = by_month.groupby(["month_start", "term"], as_index=False).agg(
+            amount=("amount", "sum"), gsu_days=("gsu_days", lambda s: s.sum(min_count=1)), days=("usage_date", "nunique")
+        )
+        fee_terms["Fee per GSU per day"] = np.where(fee_terms["gsu_days"] > 0, fee_terms["amount"] / fee_terms["gsu_days"].where(fee_terms["gsu_days"] > 0, 1), np.nan)
+        fee_terms["Month"] = fee_terms["month_start"].dt.strftime("%b %Y")
+        fee_terms["term"] = fee_terms["term"].replace("", "Term not in SKU name")
+        fee_terms = fee_terms.sort_values(["month_start", "term"]).rename(
+            columns={"term": "Term (from the SKU name)", "amount": "GSU fee", "gsu_days": "GSU-days billed", "days": "Days billed"}
+        )[["Month", "Term (from the SKU name)", "Days billed", "GSU-days billed", "GSU fee", "Fee per GSU per day"]]
+    split_table = pd.DataFrame()
+    if fee_split is not None and len(fee_split):
+        split_main = fee_split.copy()
+        split_main["usage_date"] = pd.to_datetime(split_main["usage_date"])
+        split_main = split_main[(split_main["usage_date"] >= pd.Timestamp(main.start)) & (split_main["usage_date"] <= pd.Timestamp(main.end))]
+        if len(split_main):
+            split_table = (
+                split_main.groupby(["usage_date", "line", "source"], as_index=False)
+                .agg(share=("share", "sum"), amount=("amount", "sum"))
+                .sort_values(["usage_date", "line"])
+                .rename(columns={"usage_date": "Date", "line": "Line in the Management View", "source": "GSU-hours from", "share": "Share of the day's fee", "amount": "GSU fee"})
+            )
+            split_table["Date"] = split_table["Date"].dt.date
     order_blocks = [
         Block(
             orders_table if len(orders_table) else pd.DataFrame({"Status": ["gsu_orders.yaml not found or empty."]}),
@@ -1731,12 +1829,30 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
             money=["Price per GSU per day (from the file)"],
             dates=["Start", "End"],
         ),
-        Block(fee_terms, title=f"GSU fee by term, {main.label}", money=["GSU fee", "Fee per GSU per day"], numbers=["GSU-days billed"]),
+        Block(
+            fee_terms,
+            title="GSU fee by month and term",
+            note="The GSU price is set per month, so the fee per GSU per day is lower in a 31-day month than in a 30-day month.",
+            money=["GSU fee", "Fee per GSU per day"],
+            numbers=["GSU-days billed"],
+            integers=["Days billed"],
+        ),
+        Block(
+            split_table,
+            title=f"GSU fee by model and day, {main.label}",
+            note=(
+                "Billing has one GSU fee line for all models. Each day's fee is split by the GSU-hours of each model, from Cloud Monitoring first, then the "
+                "GSU history in BigQuery, then gsu_orders.yaml. The split lines always add up to the billed fee."
+            ),
+            money=["GSU fee"],
+            percents=["Share of the day's fee"],
+            dates=["Date"],
+        ),
         Block(
             check_table,
             title=f"Daily cross-check: billing, Cloud Monitoring and orders, {main.label}",
             note="Order start and end days are partial days and are not checked. Differences under half a GSU are ignored.",
-            numbers=["GSUs billed (fee seconds / 86,400)", "GSUs in Cloud Monitoring", "GSUs in gsu_orders.yaml"],
+            numbers=["GSUs billed (from the fee usage)", "GSUs in Cloud Monitoring", "GSUs in gsu_orders.yaml"],
             dates=["Date"],
         ),
     ]
@@ -1750,10 +1866,9 @@ def analyse(inputs: GsuInputs | None, included: pd.DataFrame, plan: ReportPlan, 
             )
         )
 
-    hourly_store = pd.concat([s.hourly for s in sections.values() if len(s.hourly)], ignore_index=True) if any(len(s.hourly) for s in sections.values()) else pd.DataFrame()
-    actuals = pd.concat([s.actuals for s in sections.values() if len(s.actuals)], ignore_index=True) if sections else pd.DataFrame()
-    teams_frames = [s.teams for s in sections.values() if len(s.teams)]
-    teams = pd.concat(teams_frames, ignore_index=True) if teams_frames else pd.DataFrame()
+    hourly_store = pd.DataFrame([record for s in sections.values() for record in s.hourly.to_dict("records")])
+    actuals = pd.DataFrame([record for s in sections.values() for record in s.actuals.to_dict("records")])
+    teams = pd.DataFrame([record for s in sections.values() for record in s.teams.to_dict("records")])
     if len(teams) and "Estimated shared cost" in teams.columns:
         teams = teams.sort_values(["Estimated shared cost", "Pay-as-you-go cost (GSU region)"], ascending=False).reset_index(drop=True)
     summary = [item for s in sections.values() for item in s.summary]

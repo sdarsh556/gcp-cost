@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import pandas as pd
 
@@ -27,6 +29,10 @@ METHOD_UNMAPPED = "unmapped_project"
 METHOD_EXCLUDED = "excluded_cost_type"
 METHOD_SPLIT = "unlabelled_split"
 METHOD_DEFAULT = "unlabelled_default_owner"
+METHOD_CENTRAL_UNIT = "central_rule_by_unit"
+GSU_RULE_ID = "gsu"
+_GSU_SERVICE = re.compile(r"vertex|agent|gemini|generative|ai platform", re.IGNORECASE)
+_GSU_SKU = re.compile(r"throughput|scale unit|\bgsu\b", re.IGNORECASE)
 
 SPLIT_OWNER = "__split__"
 SCALED_COLUMNS = ("amount", "cost", "cost_eff_default", "cost_at_list", "credits", "usage_amount")
@@ -91,11 +97,42 @@ def attribute(df: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
     decision_frame = pd.DataFrame(decisions, columns=DECISION_COLUMNS)
     table = pd.concat([unique, decision_frame], axis=1)
     out = out.merge(table, on=KEY_COLUMNS, how="left").drop(columns=["_portfolio_key"])
+    out = _detect_gsu_fee_by_unit(out, config)
     out = _expand_splits(out, config)
     out = _apply_default_owner(out, config)
     out["owner_label"] = np.where(out["bucket"] == BUCKET_CENTRAL, out["line_item"], out["owner"])
     validate_attribution(out)
     return out
+
+
+def _detect_gsu_fee_by_unit(df: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
+    if "usage_unit" not in df.columns or "pricing_unit" not in df.columns or df.empty:
+        return df
+    unit = df["usage_unit"].fillna("").astype(str).str.strip().str.lower()
+    pricing = df["pricing_unit"].fillna("").astype(str).str.strip().str.lower()
+    service = df["service"].fillna("").astype(str)
+    sku = df["sku"].fillna("").astype(str)
+    project = config.gsu.project or config.main_project
+    looks_like_fee = (
+        (df["project_id"] == project)
+        & df["bucket"].isin([BUCKET_UNLABELLED, BUCKET_PORTFOLIO])
+        & (df["method"] != METHOD_LABEL)
+        & unit.isin(["seconds", "second", "s"])
+        & pricing.str.startswith("month")
+        & (service.str.contains(_GSU_SERVICE) | service.str.lower().isin(config.genai_services) | sku.str.contains(_GSU_SKU))
+    )
+    if not looks_like_fee.any():
+        return df
+    rule = next((r for r in config.central_rules if r.id == GSU_RULE_ID), None)
+    line = rule.fallback_line_item if rule is not None else "GSU"
+    df = df.copy()
+    df.loc[looks_like_fee, "bucket"] = BUCKET_CENTRAL
+    df.loc[looks_like_fee, "owner_id"] = "central"
+    df.loc[looks_like_fee, "owner"] = CENTRAL_NAME
+    df.loc[looks_like_fee, "line_item"] = line
+    df.loc[looks_like_fee, "method"] = METHOD_CENTRAL_UNIT
+    df.loc[looks_like_fee, "rule_id"] = GSU_RULE_ID
+    return df
 
 
 def _expand_splits(df: pd.DataFrame, config: AppConfig) -> pd.DataFrame:

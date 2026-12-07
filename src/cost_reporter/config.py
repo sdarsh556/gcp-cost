@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -190,6 +190,9 @@ class GsuConfig:
     history_days: int = 120
     renewal_warning_days: int = 30
     term_prices: dict = field(default_factory=dict)
+    split_fee_by_model: bool = True
+    line_name: str = "{model} GSU"
+    model_names: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -202,9 +205,29 @@ class GsuOrder:
     start: object
     end: object
     price_per_gsu_day: float | None = None
+    start_at: object = None
+    end_at: object = None
+
+    @property
+    def starts(self) -> datetime:
+        return self.start_at or datetime(self.start.year, self.start.month, self.start.day)
+
+    @property
+    def ends(self) -> datetime:
+        return self.end_at or datetime(self.end.year, self.end.month, self.end.day)
 
     def active_on(self, day) -> bool:
-        return self.start <= day < self.end
+        day_start = datetime(day.year, day.month, day.day)
+        return self.starts < day_start + timedelta(days=1) and self.ends > day_start
+
+    def active_at(self, moment: datetime) -> bool:
+        return self.starts <= moment < self.ends
+
+    def hours_on(self, day) -> float:
+        day_start = datetime(day.year, day.month, day.day)
+        first = max(self.starts, day_start)
+        last = min(self.ends, day_start + timedelta(days=1))
+        return max(0.0, (last - first).total_seconds() / 3600.0)
 
 
 @dataclass
@@ -511,6 +534,22 @@ def _parse_date(value: Any):
     return datetime.strptime(str(value).strip(), "%Y-%m-%d").date()
 
 
+def _parse_moment(value: Any) -> tuple[Any, datetime | None]:
+    if isinstance(value, datetime):
+        moment = value.replace(tzinfo=None)
+        return moment.date(), (moment if (moment.hour, moment.minute, moment.second) != (0, 0, 0) else None)
+    if hasattr(value, "year"):
+        return value, None
+    text = str(value).strip().replace("T", " ")
+    for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            moment = datetime.strptime(text, pattern)
+            return moment.date(), (moment if (moment.hour, moment.minute, moment.second) != (0, 0, 0) else None)
+        except ValueError:
+            continue
+    return datetime.strptime(text, "%Y-%m-%d").date(), None
+
+
 def parse_gsu_orders(raw: Any, errors: list[str]) -> list[GsuOrder]:
     if raw is None:
         return []
@@ -531,12 +570,14 @@ def parse_gsu_orders(raw: Any, errors: list[str]) -> list[GsuOrder]:
             errors.append(f"{where}: missing {', '.join(missing)}")
             continue
         try:
-            start = _parse_date(spec["start"])
-            end = _parse_date(spec["end"])
+            start, start_at = _parse_moment(spec["start"])
+            end, end_at = _parse_moment(spec["end"])
         except ValueError:
-            errors.append(f"{where}: start and end must be dates in YYYY-MM-DD format")
+            errors.append(f"{where}: start and end must be dates in YYYY-MM-DD format, optionally with a time as YYYY-MM-DD HH:MM")
             continue
-        if end <= start:
+        starts = start_at or datetime(start.year, start.month, start.day)
+        ends = end_at or datetime(end.year, end.month, end.day)
+        if ends <= starts:
             errors.append(f"{where}: end must be after start")
             continue
         try:
@@ -560,8 +601,21 @@ def parse_gsu_orders(raw: Any, errors: list[str]) -> list[GsuOrder]:
                 start=start,
                 end=end,
                 price_per_gsu_day=price,
+                start_at=start_at,
+                end_at=end_at,
             )
         )
+    by_order: dict[str, list[GsuOrder]] = {}
+    for order in orders:
+        by_order.setdefault(order.order, []).append(order)
+    for order_id, periods in by_order.items():
+        periods.sort(key=lambda o: o.starts)
+        for previous, current in zip(periods, periods[1:]):
+            if current.starts < previous.ends:
+                errors.append(
+                    f"gsu_orders.yaml: order {order_id} has overlapping periods ({previous.starts:%Y-%m-%d %H:%M} to {previous.ends:%Y-%m-%d %H:%M} "
+                    f"and {current.starts:%Y-%m-%d %H:%M} to {current.ends:%Y-%m-%d %H:%M}); each period must end where the next starts"
+                )
     return orders
 
 
@@ -820,6 +874,13 @@ def load_config(location: str | None = None) -> AppConfig:
     if not isinstance(gsu.term_prices, dict):
         errors.append("report.yaml: gsu.term_prices must map a term, for example '1 year', to INR per GSU per day")
     gsu.term_prices = term_prices
+    if not isinstance(gsu.model_names, dict):
+        errors.append("report.yaml: gsu.model_names must map a model id, for example gemini-3.5-flash-lite, to the name shown in the report")
+        gsu.model_names = {}
+    gsu.model_names = {str(k).strip(): str(v).strip() for k, v in gsu.model_names.items() if v is not None and str(v).strip()}
+    gsu.line_name = str(gsu.line_name or "{model} GSU").strip()
+    if "{model}" not in gsu.line_name:
+        errors.append("report.yaml: gsu.line_name must contain {model}, for example '{model} GSU'")
     gsu_orders = parse_gsu_orders(raw_files.get("gsu_orders.yaml"), errors)
     weights = dict(DEFAULT_TOKEN_WEIGHTS)
     for key, value in (gsu_raw.get("token_weights") or {}).items():

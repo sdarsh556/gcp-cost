@@ -44,6 +44,9 @@ gsu:
   weight_change_flag: 0.2
   term_prices:
     1 year: 6276
+  split_fee_by_model: true
+  line_name: "{model} GSU"
+  model_names: {}
   scenario_max_gsus: 10
   change_compare_days: 7
   history_days: 120

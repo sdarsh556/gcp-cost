@@ -109,7 +109,7 @@ def _labels(labels: dict) -> str:
     return json.dumps([{"key": k, "value": v} for k, v in sorted(labels.items())], separators=(",", ":"))
 
 
-def generate_sample_raw(start: date, end: date, seed: int = 7) -> pd.DataFrame:
+def generate_sample_raw(start: date, end: date, seed: int = 7, gsu_days=None) -> pd.DataFrame:
     rng = random.Random(seed)
     rows = []
     origin = date(2026, 10, 1)
@@ -132,7 +132,7 @@ def generate_sample_raw(start: date, end: date, seed: int = 7) -> pd.DataFrame:
                     "cost_type": cost_type,
                     "labels_json": _labels(labels),
                     "usage_unit": unit,
-                    "pricing_unit": "count" if unit == "requests" else ("hour" if "Storage" in sku and unit == "seconds" else ""),
+                    "pricing_unit": "count" if unit == "requests" else ("month" if sku == GSU_SKU else ("hour" if "Storage" in sku and unit == "seconds" else "")),
                     "usage_amount": usage,
                     "cost": cost,
                     "cost_eff_default": cost * eff_factor,
@@ -163,6 +163,10 @@ def generate_sample_raw(start: date, end: date, seed: int = 7) -> pd.DataFrame:
             list_factor = 1.22 if service == "Vertex AI Search" else 1.0
             eff_factor = 1.18 if sku.startswith("N2 Instance Core") else 1.0
             usage = SAMPLE_GSUS * 86400.0 if sku == GSU_SKU else cost * 10.0
+            if sku == GSU_SKU and gsu_days is not None:
+                billed = float(gsu_days(day))
+                cost = base * billed / SAMPLE_GSUS
+                usage = billed * 86400.0
             add(project, labels, service, sku, unit, usage, cost, credits=credits, eff_factor=eff_factor, list_factor=list_factor)
 
         add("", {}, "Invoice", "Tax", "", 0.0, 9500.0, cost_type="tax")
@@ -294,9 +298,16 @@ class SampleMonitoringSource:
 class SampleRunner:
     def __init__(self, config: AppConfig, start: date, end: date, seed: int = 7, gsus: list[SampleGsu] | None = None):
         self.config = config
-        self.raw = generate_sample_raw(start, end, seed)
         self.client = None
         self.monitoring = SampleMonitoringSource(config, gsus)
+        self.raw = generate_sample_raw(start, end, seed, self._gsu_days if gsus else None)
+
+    def _gsu_days(self, day: date) -> float:
+        from .gsu import hour_window
+
+        first, last = hour_window(self.config.timezone, day, day)
+        minutes = self.monitoring.minutes(first, last)
+        return float(minutes.groupby("minute")["gsu_limit"].sum().sum()) / 1440.0
 
     def _hourly_model_usage(self, params: dict) -> pd.DataFrame:
         from .gsu import hour_window

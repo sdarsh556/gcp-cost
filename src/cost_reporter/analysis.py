@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -19,7 +20,7 @@ from .attribute import (
     UNMAPPED_NAME,
     decide,
 )
-from . import anomalies, changes, gsu, new_labels, tokens
+from . import anomalies, changes, gsu, gsu_split, new_labels, tokens
 from .config import AppConfig
 from .genai import classify_token_type, is_cache_storage, parse_model, token_category
 from .history import HistoryData
@@ -27,6 +28,8 @@ from .model import Block, Sheet
 from .normalize import INDEPENDENT, suggest_key_alias, suggest_portfolio_aliases
 from .periods import MONTHLY, WEEKLY, Period, ReportPlan, month_end
 from .text import format_inr
+
+log = logging.getLogger(__name__)
 
 ZERO = 0.005
 NOT_SET = "(not set)"
@@ -1244,6 +1247,13 @@ def build_report(
 ) -> Report:
     extras = extras or Extras()
     generated_at = generated_at or datetime.now(timezone.utc)
+    gsu_history = history.gsu_daily if history is not None else None
+    gsu_monitoring = extras.gsu.monitoring if extras.gsu is not None else None
+    try:
+        facts, split_flags, gsu_fee_split = gsu_split.split_gsu_fee(facts, plan, config, gsu_monitoring, gsu_history)
+    except Exception as exc:
+        log.warning("GSU fee split skipped: %s", exc)
+        split_flags, gsu_fee_split = [f"The GSU fee could not be split by model ({type(exc).__name__}: {exc}); it is shown as one line. The total is unchanged."], None
     facts = enrich(facts, config)
     included = facts[facts["bucket"] != BUCKET_EXCLUDED].copy()
     main = included[included["project_id"] == config.main_project].copy()
@@ -1261,8 +1271,13 @@ def build_report(
 
     label_checks = new_labels.compute(included, plan, config)
     token_sheet, token_email, token_flags = tokens.build_sheet(included, plan, config)
-    gsu_history = history.gsu_daily if history is not None else None
-    gsu_result = gsu.analyse(extras.gsu, included, plan, config, gsu_history) if config.gsu.enabled else None
+    gsu_result = None
+    if config.gsu.enabled:
+        try:
+            gsu_result = gsu.analyse(extras.gsu, included, plan, config, gsu_history, gsu_fee_split)
+        except Exception as exc:
+            log.warning("GSU analysis failed: %s", exc, exc_info=True)
+            gsu_result = gsu._empty_result(f"the analysis stopped with an error ({type(exc).__name__}: {exc}); the rest of the report is unaffected")
     data_check = data_check_result(included, plan, config)
     tieout_gap = _tieout_difference(included, plan, config, extras)
 
@@ -1276,6 +1291,7 @@ def build_report(
             f"The report total for {plan.main_period.label} differs from the billing console basis by {format_inr(tieout_gap)}, "
             f"more than the {format_inr(config.thresholds.tieout_max_difference)} threshold; see the Reconciliation sheet."
         )
+    flags.extend(split_flags)
     if gsu_result is not None:
         flags.extend(gsu_result.flags)
     flags.extend(token_flags)

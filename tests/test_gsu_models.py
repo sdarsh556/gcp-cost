@@ -53,8 +53,10 @@ def test_orders_file_is_loaded_and_optional(tmp_path):
     config = load_config(str(target))
     assert config.gsu_orders_loaded
     assert {o.order for o in config.gsu_orders} >= {"1792058087844"}
-    current = next(o for o in config.gsu_orders if o.order == "1792058087844")
-    assert (current.model, current.gsus, current.end) == (FLASH, 6, date(2027, 1, 26))
+    periods = [o for o in config.gsu_orders if o.order == "1792058087844"]
+    assert [(o.gsus, o.end) for o in periods] == [(6, date(2026, 12, 2)), (3, date(2027, 1, 26))]
+    lite = next(o for o in config.gsu_orders if o.model == "gemini-3.5-flash-lite")
+    assert lite.start_at == datetime(2026, 12, 2, 10, 30)
 
     (target / "gsu_orders.yaml").unlink()
     config = load_config(str(target))
@@ -101,8 +103,10 @@ def test_changeover_to_a_second_model_is_analysed_per_model(config, tmp_path):
     mtd = result.actuals[result.actuals["Period"] == plan.main_period.label].set_index("Model")
     assert mtd.loc[FLASH, "Pay-as-you-go price per 1M units"] == pytest.approx(157.1, rel=0.01)
     assert mtd.loc[FLASH_LITE, "Pay-as-you-go price per 1M units"] == pytest.approx(78.55, rel=0.01)
-    fee_total = float(gsu.gsu_fee_daily(report_included(report, cfg)).pipe(lambda f: gsu._in(f, plan.main_period))["amount"].sum())
-    assert float(mtd["GSU cost"].sum()) == pytest.approx(fee_total)
+    gsu_lines = {row.group: row.values[plan.main_period.label] for row in report.management if row.section == "central" and row.group.endswith("GSU")}
+    assert set(gsu_lines) == {"Gemini 3.5 Flash GSU", "Gemini 3.5 Flash Lite GSU"}
+    assert mtd.loc[FLASH, "GSU cost"] == pytest.approx(gsu_lines["Gemini 3.5 Flash GSU"])
+    assert mtd.loc[FLASH_LITE, "GSU cost"] == pytest.approx(gsu_lines["Gemini 3.5 Flash Lite GSU"])
 
     lite_summary = dict(item for item in result.summary if item[0].startswith(FLASH_LITE))
     assert lite_summary[f"{FLASH_LITE} ({REGION}): GSUs (average while held)"].startswith("4.0 on")
@@ -118,19 +122,7 @@ def test_changeover_to_a_second_model_is_analysed_per_model(config, tmp_path):
     assert orders_sheet.name == "GSU Orders and Changes"
     assert any(block.title.startswith("Change on 15 Nov 2026") for block in orders_sheet.blocks)
 
-    assert any("Billing shows GSU fees for 6.0 GSUs but gsu_orders.yaml lists 4" in flag for flag in result.flags)
-
-
-def report_included(report, config):
-    from cost_reporter.attribute import BUCKET_EXCLUDED
-
-    data = next(s for s in report.sheets if s.name == "Data")
-    del data
-    plan = report.plan
-    runner = SampleRunner(config, plan.window_start, plan.window_end)
-    raw = runner.query_df("extract_costs", "", {"start_date": plan.window_start, "end_date": plan.window_end})
-    facts, _ = prepare_facts(raw, config)
-    return facts[facts["bucket"] != BUCKET_EXCLUDED]
+    assert not any("Billing shows GSU fees" in flag for flag in result.flags)
 
 
 def test_gsu_count_change_is_replayed(config, tmp_path):
@@ -269,8 +261,9 @@ def test_orders_renewal_and_mismatch_flags(config, tmp_path):
     flags = report.extra["gsu"].flags
     assert any("GSU order C3" in f and "ends on 10 Dec 2026, in 20 day(s)" in f for f in flags)
     assert any("Cloud Monitoring shows 6 GSUs of gemini-3.5-flash in asia-south1 but gsu_orders.yaml lists 7" in f for f in flags)
-    check = next(b for b in report.extra["gsu"].sheets[1].blocks if b.title.startswith("Daily cross-check")).df
-    assert (check["GSUs in Cloud Monitoring"] == 6).all()
+    check = next(b for b in report.extra["gsu"].sheets[1].blocks if b.title.startswith("Daily cross-check")).df.set_index("Date")
+    assert check.loc[date(2026, 11, 1), "GSUs in Cloud Monitoring"] == pytest.approx(6.25)
+    assert (check.drop(index=date(2026, 11, 1))["GSUs in Cloud Monitoring"] == 6).all()
 
 
 def test_consistent_orders_raise_no_cross_check_flags(config, tmp_path):
