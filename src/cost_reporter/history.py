@@ -71,6 +71,14 @@ GSU_DAILY_SCHEMA = [
 ]
 
 
+EXPORT_FIELDS_SCHEMA = [
+    ("run_id", "STRING"),
+    ("run_date", "DATE"),
+    ("first_seen", "DATE"),
+    ("field_path", "STRING"),
+    ("data_type", "STRING"),
+]
+
 EMAIL_LOG_SCHEMA = [
     ("run_id", "STRING"),
     ("run_date", "DATE"),
@@ -97,6 +105,7 @@ class HistoryData:
     month_report_total: float | None = None
     month_report_run_date: date | None = None
     gsu_daily: pd.DataFrame | None = None
+    export_fields: pd.DataFrame | None = None
 
 
 class HistoryStore:
@@ -134,6 +143,7 @@ class HistoryStore:
             (self.daily_totals, DAILY_TOTALS_SCHEMA),
             (self.gsu_hours, GSU_HOURS_SCHEMA),
             (self.gsu_daily, GSU_DAILY_SCHEMA),
+            (self.export_fields, EXPORT_FIELDS_SCHEMA),
             (self.email_log, EMAIL_LOG_SCHEMA),
         ):
             table = bq.Table(table_id, schema=[bq.SchemaField(name, kind) for name, kind in schema])
@@ -155,6 +165,39 @@ class HistoryStore:
     @property
     def gsu_daily(self) -> str:
         return f"{self.dataset}.gsu_daily"
+
+    @property
+    def export_fields(self) -> str:
+        return f"{self.dataset}.export_fields"
+
+    def load_export_fields(self) -> pd.DataFrame:
+        sql = f"""
+SELECT field_path, MIN(first_seen) AS first_seen
+FROM `{self.export_fields}`
+GROUP BY field_path
+"""
+        return self.runner.query_df("history_export_fields", sql, {})
+
+    def record_export_fields(self, run_id: str, run_date: date, fields: pd.DataFrame) -> None:
+        if fields is None or len(fields) == 0:
+            return
+        bq = self._bigquery
+        rows = [
+            {
+                "run_id": run_id,
+                "run_date": run_date.isoformat(),
+                "first_seen": run_date.isoformat(),
+                "field_path": str(record["field_path"]),
+                "data_type": str(record.get("data_type", "")),
+            }
+            for record in fields.to_dict("records")
+        ]
+        job_config = bq.LoadJobConfig(
+            schema=[bq.SchemaField(name, kind) for name, kind in EXPORT_FIELDS_SCHEMA],
+            write_disposition=bq.WriteDisposition.WRITE_APPEND,
+        )
+        self.client.load_table_from_json(rows, self.export_fields, job_config=job_config).result()
+        log.info("Billing export columns recorded (%d new)", len(rows))
 
     def record_gsu_daily(self, run_id: str, run_date: date, daily: pd.DataFrame) -> None:
         bq = self._bigquery
@@ -310,6 +353,10 @@ LIMIT 1
             data.gsu_daily = self.load_gsu_daily(run_date)
         except Exception as exc:
             log.warning("GSU daily history unavailable: %s", exc)
+        try:
+            data.export_fields = self.load_export_fields()
+        except Exception as exc:
+            log.warning("Billing export column history unavailable: %s", exc)
         return data
 
     def record(self, run: dict, daily_totals: pd.DataFrame | None) -> None:

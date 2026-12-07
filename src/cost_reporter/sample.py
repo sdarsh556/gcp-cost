@@ -392,6 +392,11 @@ class SampleRunner:
             for column in ("cost", "cost_eff_default", "cost_at_list", "credits"):
                 grouped[column] = grouped[column] * 0.997
             return grouped
+        if name == "export_fields":
+            from .export_fields import KNOWN_TOP_LEVEL
+
+            paths = sorted(KNOWN_TOP_LEVEL | {"service.id", "service.description", "sku.id", "sku.description", "labels.key", "labels.value", "usage.amount", "usage.unit"})
+            return pd.DataFrame({"field_path": paths, "data_type": "STRING"})
         if name == "hourly_model_usage":
             return self._hourly_model_usage(params)
         if name == "completeness":

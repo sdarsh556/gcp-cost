@@ -144,6 +144,7 @@ The job's service account needs `roles/monitoring.viewer` on the GSU project. `d
 - **Scheduled runs** pass `run --scheduled`. Only scheduled runs are protected against sending the same email twice, so a manual run never stops the 08:00 email.
 - **Data check:** if the report day's total is below 50% of the average of the previous 7 days (`thresholds.data_check_min_ratio`, `thresholds.data_check_days`), the subject ends with "Data check failed" and the first point to review explains why. This catches a partly loaded billing export.
 - **Console tie-out:** if the report total differs from the console basis by more than ₹1,000 (`thresholds.tieout_max_difference`), a point to review says so.
+- **New billing export columns:** each run reads the column list of the billing export (`INFORMATION_SCHEMA.COLUMN_FIELD_PATHS`, about 10 MB). A column that was not there before is a point to review for a week. A column that looks like service account or API key attribution is a point to review on every run, because the billing console already shows cost by service account and API key but the export does not have it yet; when it arrives, that report can be built. The columns seen are kept in `finops_reporting.export_fields`; without run history, only unknown top-level columns are flagged. The Reconciliation sheet lists the result.
 
 ## Configuration files (`config/`)
 
@@ -303,6 +304,7 @@ With `history.enabled`, each run records itself in `il-gcp-prj-aiagentspace-ss.f
 - `daily_totals`: the run's daily totals
 - `gsu_hours` and `gsu_daily`: hourly and daily GSU figures by model, kept beyond Cloud Monitoring's 6 weeks and used for the change analysis
 - `email_log`: one row per email sent
+- `export_fields`: the billing export columns each run has seen, with the date each was first seen
 
 History is used for three things:
 

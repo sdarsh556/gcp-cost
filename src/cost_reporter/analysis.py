@@ -20,7 +20,7 @@ from .attribute import (
     UNMAPPED_NAME,
     decide,
 )
-from . import anomalies, changes, gsu, gsu_split, new_labels, tokens
+from . import anomalies, changes, export_fields, gsu, gsu_split, new_labels, tokens
 from .config import AppConfig
 from .genai import classify_token_type, is_cache_storage, parse_model, token_category
 from .history import HistoryData
@@ -55,6 +55,8 @@ class Extras:
     completeness: dict | None = None
     config_warnings: list[str] = field(default_factory=list)
     gsu: "gsu.GsuInputs | None" = None
+    export_fields: pd.DataFrame | None = None
+    export_fields_error: str | None = None
 
 
 @dataclass
@@ -978,7 +980,16 @@ def _label_quality(main: pd.DataFrame, included: pd.DataFrame, plan: ReportPlan,
     return Sheet("Label Quality", blocks or [Block(pd.DataFrame(), title="Label quality")]), flags
 
 
-def _reconciliation(facts: pd.DataFrame, included: pd.DataFrame, plan: ReportPlan, config: AppConfig, extras: Extras, history: HistoryData | None, completeness: dict) -> Sheet:
+def _reconciliation(
+    facts: pd.DataFrame,
+    included: pd.DataFrame,
+    plan: ReportPlan,
+    config: AppConfig,
+    extras: Extras,
+    history: HistoryData | None,
+    completeness: dict,
+    field_block: Block | None = None,
+) -> Sheet:
     main_period = plan.main_period
     label = main_period.label
     blocks = []
@@ -1105,6 +1116,8 @@ def _reconciliation(facts: pd.DataFrame, included: pd.DataFrame, plan: ReportPla
             ]
         )
         blocks.append(Block(frame, title=f"Previous month since its report of {history.month_report_run_date}", money=["Month report", "Now", "Change"]))
+    if field_block is not None:
+        blocks.append(field_block)
     return Sheet("Reconciliation", blocks)
 
 
@@ -1291,6 +1304,14 @@ def build_report(
             f"The report total for {plan.main_period.label} differs from the billing console basis by {format_inr(tieout_gap)}, "
             f"more than the {format_inr(config.thresholds.tieout_max_difference)} threshold; see the Reconciliation sheet."
         )
+    try:
+        field_check = export_fields.check(
+            extras.export_fields, history.export_fields if history is not None else None, plan.run_date, extras.export_fields_error
+        )
+    except Exception as exc:
+        log.warning("Billing export column check skipped: %s", exc)
+        field_check = export_fields.FieldCheck()
+    flags.extend(field_check.flags)
     flags.extend(split_flags)
     if gsu_result is not None:
         flags.extend(gsu_result.flags)
@@ -1323,7 +1344,7 @@ def build_report(
         _unlabelled(main, plan, config, extras),
         quality_sheet,
         *([new_labels.build_sheet(label_checks, plan, config)] if label_checks else []),
-        _reconciliation(facts, included, plan, config, extras, history, completeness),
+        _reconciliation(facts, included, plan, config, extras, history, completeness, field_check.block),
         _allocation_audit(included, plan),
         _data_sheet(facts, plan, config),
     ]
@@ -1351,5 +1372,6 @@ def build_report(
             "biggest_changes": biggest,
             "anomalies": anomaly_frame,
             "data_check": data_check,
+            "export_fields": field_check,
         },
     )

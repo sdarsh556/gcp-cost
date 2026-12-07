@@ -122,6 +122,16 @@ GROUP BY usage_hour, region, sku_id, sku, usage_unit, pricing_unit, labels_json
 """
 
 
+def export_fields(config: AppConfig) -> str:
+    project, dataset, _ = config.billing_table.split(".")
+    return f"""
+SELECT field_path, data_type
+FROM `{project}.{dataset}.INFORMATION_SCHEMA.COLUMN_FIELD_PATHS`
+WHERE table_name = @table_name
+ORDER BY field_path
+"""
+
+
 def unlabelled_resources(config: AppConfig) -> str:
     limit = max(1, int(config.unlabelled_resource_limit))
     return f"""

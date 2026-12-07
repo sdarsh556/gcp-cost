@@ -149,6 +149,11 @@ def collect_extras(runner, config: AppConfig, plan: ReportPlan, monitoring=None)
     except Exception as exc:
         log.warning("Completeness check failed: %s", exc)
         extras.completeness = {"status": "Not checked", "detail": f"{type(exc).__name__}: {exc}"}
+    try:
+        extras.export_fields = runner.query_df("export_fields", queries.export_fields(config), {"table_name": config.billing_table.split(".")[-1]})
+    except Exception as exc:
+        log.warning("Billing export column check failed: %s", exc)
+        extras.export_fields_error = f"{type(exc).__name__}: {exc}"
     if config.gsu.enabled:
         extras.gsu = collect_gsu(runner, config, plan, monitoring)
     return extras
@@ -440,6 +445,12 @@ def execute_run(
                 store.record_gsu_hours(run_id, run_date, gsu_result.hourly)
             except Exception as exc:
                 log.warning("Recording GSU history failed: %s", exc)
+        field_check = report.extra.get("export_fields")
+        if field_check is not None and len(field_check.new_fields):
+            try:
+                store.record_export_fields(run_id, run_date, field_check.new_fields)
+            except Exception as exc:
+                log.warning("Recording billing export columns failed: %s", exc)
         if gsu_result is not None and gsu_result.available and len(gsu_result.daily):
             try:
                 store.record_gsu_daily(run_id, run_date, gsu_result.daily)

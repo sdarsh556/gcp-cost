@@ -159,6 +159,9 @@ class _FakeStore:
     def record_gsu_daily(self, run_id, run_date, daily):
         return None
 
+    def record_export_fields(self, run_id, run_date, fields):
+        return None
+
 
 def test_manual_run_does_not_block_the_scheduled_email(config, tmp_path, monkeypatch):
     email = dataclasses.replace(config.email, smtp_host="smtp.example.internal", sender="r@example.com", to=["a@example.com"], login=False)
