@@ -416,3 +416,22 @@ WHERE _PARTITIONTIME >= TIMESTAMP('2026-11-27')
   AND REGEXP_CONTAINS(LOWER(sku.description), r'provisioned throughput')
 GROUP BY 1, 2, 3, 4, 5
 ORDER BY 1
+
+
+
+
+SELECT field_path, data_type
+FROM `il-gcp-prj-billing-center.billing_export.INFORMATION_SCHEMA.COLUMN_FIELD_PATHS`
+WHERE table_name = 'gcp_billing_export_resource_v1_011FE4_6CB7DB_CC1D46'
+  AND REGEXP_CONTAINS(LOWER(field_path), r'account|principal|api|key|identity|credential|access')
+ORDER BY field_path
+
+
+
+SELECT sl.key, COUNT(*) AS row_count, ROUND(SUM(cost), 2) AS cost
+FROM `il-gcp-prj-billing-center.billing_export.gcp_billing_export_resource_v1_011FE4_6CB7DB_CC1D46`,
+  UNNEST(system_labels) AS sl
+WHERE _PARTITIONTIME >= TIMESTAMP('2026-12-01')
+  AND DATE(usage_start_time, 'America/Los_Angeles') BETWEEN '2026-12-01' AND '2026-12-07'
+GROUP BY 1
+ORDER BY 3 DESC
