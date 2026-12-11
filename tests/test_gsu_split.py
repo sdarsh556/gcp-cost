@@ -223,3 +223,41 @@ def test_missing_fee_is_flagged_when_monitoring_shows_gsus(config, tmp_path):
     runner.raw = runner.raw[~((runner.raw["sku"] == GSU_SKU) & (pd.to_datetime(runner.raw["usage_date"]) == pd.Timestamp("2026-11-18")))]
     report, _, _ = generate(config, runner, plan, tmp_path, monitoring=runner.monitoring)
     assert any("no GSU fee was found in billing" in f and "18 Nov" in f for f in report.extra["gsu"].flags)
+
+
+def test_a_failing_gsu_step_only_affects_that_step(config, tmp_path, monkeypatch):
+    from pandas.errors import IndexingError
+
+    from cost_reporter import gsu
+
+    def broken(*args, **kwargs):
+        raise IndexingError("Too many indexers")
+
+    monkeypatch.setattr(gsu, "attribute_shared", broken)
+    report, plan, _ = _changeover_report(config, tmp_path)
+    result = report.extra["gsu"]
+    assert result.available
+    titles = [block.title for block in result.sheet.blocks]
+    assert any(t.startswith("GSU verdict") for t in titles) and any("Scenarios" in t for t in titles)
+    problem = [f for f in result.flags if "Part of the GSU analysis" in f and "shared traffic by team" in f]
+    assert problem and "IndexingError: Too many indexers at gsu.py line" in problem[0]
+
+
+def test_a_failing_model_section_keeps_the_other_model(config, tmp_path, monkeypatch):
+    from cost_reporter import gsu
+
+    original = gsu._section
+
+    def lite_breaks(model, *args, **kwargs):
+        if model == FLASH_LITE:
+            raise KeyError("simulated")
+        return original(model, *args, **kwargs)
+
+    monkeypatch.setattr(gsu, "_section", lite_breaks)
+    report, _, _ = _changeover_report(config, tmp_path)
+    result = report.extra["gsu"]
+    assert result.available
+    titles = [block.title for block in result.sheet.blocks]
+    assert any(t.startswith(f"{FLASH_LITE}, {REGION}: GSU analysis not available") for t in titles)
+    assert any(t.startswith("GSU verdict") and FLASH in t for t in titles)
+    assert any(f"GSU analysis for {FLASH_LITE}" in f and "KeyError" in f for f in result.flags)

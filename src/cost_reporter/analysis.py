@@ -1266,7 +1266,7 @@ def build_report(
         facts, split_flags, gsu_fee_split = gsu_split.split_gsu_fee(facts, plan, config, gsu_monitoring, gsu_history)
     except Exception as exc:
         log.warning("GSU fee split skipped: %s", exc)
-        split_flags, gsu_fee_split = [f"The GSU fee could not be split by model ({type(exc).__name__}: {exc}); it is shown as one line. The total is unchanged."], None
+        split_flags, gsu_fee_split = [f"The GSU fee could not be split by model ({gsu.describe_error(exc)}); it is shown as one line. The total is unchanged."], None
     facts = enrich(facts, config)
     included = facts[facts["bucket"] != BUCKET_EXCLUDED].copy()
     main = included[included["project_id"] == config.main_project].copy()
@@ -1290,7 +1290,7 @@ def build_report(
             gsu_result = gsu.analyse(extras.gsu, included, plan, config, gsu_history, gsu_fee_split)
         except Exception as exc:
             log.warning("GSU analysis failed: %s", exc, exc_info=True)
-            gsu_result = gsu._empty_result(f"the analysis stopped with an error ({type(exc).__name__}: {exc}); the rest of the report is unaffected")
+            gsu_result = gsu._empty_result(f"the analysis stopped with an error ({gsu.describe_error(exc)}); the rest of the report is unaffected")
     data_check = data_check_result(included, plan, config)
     tieout_gap = _tieout_difference(included, plan, config, extras)
 

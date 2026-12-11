@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 import re
+import traceback
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -15,6 +18,8 @@ from .model import Block, Sheet
 from .normalize import LabelNormalizer
 from .periods import Period, ReportPlan
 from .text import format_inr
+
+log = logging.getLogger(__name__)
 
 FULL_UTILISATION = 0.98
 NOT_SET = "(not set)"
@@ -115,6 +120,28 @@ class PairSection:
     weight_source: str
     term: str
     commitment_end: date | None
+
+
+def error_location(exc: BaseException) -> str:
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return "unknown location"
+    ours = [f for f in frames if "cost_reporter" in f.filename.replace("\\", "/")]
+    frame = (ours or frames)[-1]
+    return f"{Path(frame.filename).name} line {frame.lineno}, in {frame.name}"
+
+
+def describe_error(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc} at {error_location(exc)}"
+
+
+def _guarded(label: str, problems: list[str], fn, default):
+    try:
+        return fn()
+    except Exception as exc:
+        log.warning("GSU analysis step '%s' failed: %s", label, describe_error(exc), exc_info=True)
+        problems.append(f"{label} ({describe_error(exc)})")
+        return default
 
 
 def model_key(text: str | None) -> str:
@@ -1000,16 +1027,26 @@ def _section(
     held = m_main[m_main["gsu_limit"] > 0] if has_gsus else m_main
     partial = has_gsus and len(held) < len(m_main)
     held_days = int(held["usage_date"].nunique()) if len(held) else 0
+    problems: list[str] = []
     if price > 0 and len(held):
         alternatives = {t: p for t, p in term_prices.items() if t != term}
-        scenarios, marginal, meta = _scenarios(held, price, gsu_cost_main, gsu.scenario_max_gsus, alternatives)
+        scenarios, marginal, meta = _guarded(
+            "scenarios", problems, lambda: _scenarios(held, price, gsu_cost_main, gsu.scenario_max_gsus, alternatives), (pd.DataFrame(), pd.DataFrame(), {})
+        )
     else:
         flags.append(f"{prefix}No pay-as-you-go price could be derived for {model} in this period, so GSU scenarios were skipped.")
 
-    profile = _hour_profile(held)
-    daily = _daily(minutes, billing, cost_daily, main, config, tokens)
-    teams, outside, info = attribute_shared(minutes, billing, main, config)
-    traffic = _token_traffic(tokens, main)
+    profile = _guarded("hour-of-day profile", problems, lambda: _hour_profile(held), pd.DataFrame())
+    daily = _guarded("daily GSU economics", problems, lambda: _daily(minutes, billing, cost_daily, main, config, tokens), pd.DataFrame())
+    teams, outside, info = _guarded(
+        "shared traffic by team",
+        problems,
+        lambda: attribute_shared(minutes, billing, main, config),
+        (pd.DataFrame(), pd.DataFrame(), {"headroom_hours": 0, "hours": 0, "calibration": None}),
+    )
+    traffic = _guarded("tokens by traffic type", problems, lambda: _token_traffic(tokens, main), pd.DataFrame())
+    for problem in problems:
+        flags.append(f"{prefix}Part of the GSU analysis for {model} could not be produced: {problem}. The other parts are shown.")
 
     calibration_rows = [
         ("Throughput units", "Burndown-adjusted tokens, as Google measures usage against the GSU limit (consumed_token_throughput)."),
@@ -1017,6 +1054,7 @@ def _section(
         ("Source of the token weights", weight_source),
     ]
     calibration_rows += [("Weight calculation note", note) for note in weight_notes]
+    calibration_rows += [("Part not produced", problem) for problem in problems]
     calibration_rows.append(
         (
             "Calibration factor (Monitoring pay-as-you-go units / weighted billed tokens)",
@@ -1632,6 +1670,29 @@ def _pair_fees(included: pd.DataFrame, pair_minutes: dict[tuple[str, str], pd.Da
     return result, flags
 
 
+def _failed_section(model: str, location: str, minutes: pd.DataFrame, cost_daily: pd.DataFrame, weights: dict, source: str, exc: Exception) -> PairSection:
+    status = pd.DataFrame({"Status": [f"Not produced: {describe_error(exc)}. The other models and the rest of the report are unaffected."]})
+    return PairSection(
+        model=model,
+        location=location,
+        blocks=[Block(status, title=f"{model}, {location}: GSU analysis not available")],
+        flags=[],
+        summary=[],
+        actuals=pd.DataFrame(),
+        scenarios=pd.DataFrame(),
+        teams=pd.DataFrame(),
+        hourly=pd.DataFrame(),
+        daily=pd.DataFrame(),
+        minutes=minutes,
+        price=0.0,
+        cost_daily=cost_daily,
+        weights=weights,
+        weight_source=source,
+        term="",
+        commitment_end=None,
+    )
+
+
 def analyse(
     inputs: GsuInputs | None,
     included: pd.DataFrame,
@@ -1703,30 +1764,45 @@ def analyse(
         minutes = pair_minutes[pair]
         tokens = _prepare_tokens(_select(tokens_all, model, location, config), config)
         characters = _select(characters_all, model, location, config) if characters_all is not None else None
-        weights, source, notes = calibrate_weights(tokens, characters, minutes, config)
-        billing = billing_for_pair(billing_all, model, location, weights, config)
-        sections[pair] = _section(
-            model,
-            location,
-            minutes,
-            billing,
-            tokens,
-            fee_by_pair[pair],
-            plan,
-            config,
-            weights,
-            source,
-            notes,
-            fees,
-            term_prices,
-            multi,
+        pair_problems: list[str] = []
+        weights, source, notes = _guarded(
+            "token weights",
+            pair_problems,
+            lambda: calibrate_weights(tokens, characters, minutes, config),
+            (dict(gsu.token_weights), WEIGHTS_CONFIGURED, []),
         )
+        notes = list(notes) + [f"Not produced: {problem}" for problem in pair_problems]
+        billing = billing_for_pair(billing_all, model, location, weights, config)
+        try:
+            sections[pair] = _section(
+                model,
+                location,
+                minutes,
+                billing,
+                tokens,
+                fee_by_pair[pair],
+                plan,
+                config,
+                weights,
+                source,
+                notes,
+                fees,
+                term_prices,
+                multi,
+            )
+        except Exception as exc:
+            log.warning("GSU analysis for %s in %s failed: %s", model, location, describe_error(exc), exc_info=True)
+            sections[pair] = _failed_section(model, location, minutes, fee_by_pair[pair], weights, source, exc)
+            flags.append(f"The GSU analysis for {model} in {location} could not be produced ({describe_error(exc)}); the other models are shown.")
 
     store_frames = []
+    later_problems: list[str] = []
     for pair, section in sections.items():
         tokens = _prepare_tokens(_select(tokens_all, pair[0], pair[1], config), config)
         billing = billing_for_pair(billing_all, pair[0], pair[1], section.weights, config)
-        store_frames.append(_store_daily(section, section.minutes, tokens, billing, config))
+        store_frames.append(
+            _guarded(f"daily GSU history for {pair[0]}", later_problems, lambda: _store_daily(section, section.minutes, tokens, billing, config), pd.DataFrame(columns=DAILY_STORE_COLUMNS))
+        )
     daily_store = pd.concat([f for f in store_frames if len(f)], ignore_index=True) if any(len(f) for f in store_frames) else pd.DataFrame(columns=DAILY_STORE_COLUMNS)
 
     combined = daily_store.copy()
@@ -1737,10 +1813,14 @@ def analyse(
         if first_current is not None:
             past = past[past["usage_date"] < first_current]
         combined = pd.concat([past[[c for c in DAILY_STORE_COLUMNS if c in past.columns]], combined], ignore_index=True)
-    changes, change_blocks = change_analysis(combined, sections, config)
+    changes, change_blocks = _guarded("changes in GSU count or model", later_problems, lambda: change_analysis(combined, sections, config), ([], []))
 
-    orders_table, check_table, order_flags = orders_check(config, plan, fees, sections)
+    orders_table, check_table, order_flags = _guarded(
+        "orders and daily cross-check", later_problems, lambda: orders_check(config, plan, fees, sections), (pd.DataFrame(), pd.DataFrame(), [])
+    )
     flags.extend(order_flags)
+    for problem in later_problems:
+        flags.append(f"Part of the GSU analysis could not be produced: {problem}. The other parts are shown.")
 
     for section in sections.values():
         flags.extend(section.flags)
